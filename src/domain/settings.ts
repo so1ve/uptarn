@@ -16,7 +16,12 @@ import type {
 import { unixNow } from "../shared/index.ts";
 import type { NotificationSettingsPatch } from "../validation.ts";
 import { assertJobHubManaged } from "./jobs.ts";
-import { assertMonitorHubManaged } from "./monitors.ts";
+import {
+  HUB_MONITOR_STATES_SQL,
+  assertMonitorHubManaged,
+  buildHubMonitorStatesUpsertStatement,
+  parseMonitorStateMap,
+} from "./monitors.ts";
 
 export interface ResolvedNotificationConfig {
   telegram: TelegramConfig | null;
@@ -317,6 +322,15 @@ export const parseRuntimeSettings = (
     config,
   );
 
+export async function loadNotificationConfig(
+  db: SqlDatabase,
+  config: LoadedConfig,
+): Promise<ResolvedNotificationConfig> {
+  const rows = await db.all<SettingRow>(SELECT_SETTINGS_SQL);
+
+  return parseRuntimeSettings(rows, config).notifications;
+}
+
 export const upsertSettingStmt = (
   key: string,
   value: string,
@@ -542,8 +556,18 @@ export async function deleteTarget(
   targetType: TargetType,
   targetId: string,
 ): Promise<boolean> {
+  let pruneHubMonitorStateStmt: SqlStatement | null = null;
   if (targetType === "monitor") {
     await assertMonitorHubManaged(db, targetId);
+    const stateRow = await db.first<{ states_json: string }>(
+      HUB_MONITOR_STATES_SQL,
+    );
+    const hubStates = parseMonitorStateMap(stateRow?.states_json);
+    if (Object.hasOwn(hubStates, targetId)) {
+      delete hubStates[targetId];
+      pruneHubMonitorStateStmt =
+        buildHubMonitorStatesUpsertStatement(hubStates);
+    }
   } else if (targetType === "job") {
     await assertJobHubManaged(db, targetId);
   }
@@ -565,6 +589,9 @@ export async function deleteTarget(
         params: [targetId],
       },
     );
+  }
+  if (pruneHubMonitorStateStmt) {
+    statements.push(pruneHubMonitorStateStmt);
   }
   statements.push({
     sql: `DELETE FROM ${table} WHERE ${pk} = ?1`,

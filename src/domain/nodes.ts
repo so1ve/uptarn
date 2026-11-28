@@ -23,25 +23,132 @@ import {
   unixNow,
 } from "../shared/index.ts";
 import type { AlertObservation, AlertStateRow } from "./alerts.ts";
-import { ALERT_STATE_COLUMNS, buildAlertStatements } from "./alerts.ts";
+import { buildAlertStatements } from "./alerts.ts";
 import type { MaintenanceRow } from "./maintenances.ts";
 import {
-  SELECT_ACTIVE_MAINTENANCES_SQL,
   maintenanceMuteUntil,
   parseActiveMaintenances,
 } from "./maintenances.ts";
-import type { MonitorConfigFields, ProbeResult } from "./monitors.ts";
+import type {
+  MonitorConfigFields,
+  MonitorStateMap,
+  ProbeResult,
+} from "./monitors.ts";
 import {
+  HUB_MONITOR_STATES_SQL,
   MONITOR_CONFIG_KEYS,
-  buildMonitorResultStatement,
+  applyMonitorProbeResult,
+  buildHubMonitorStatesUpsertStatement,
   buildMonitorUpsertStatements,
   monitorOkSummary,
+  parseMonitorStateMap,
 } from "./monitors.ts";
-import type { SettingRow } from "./settings.ts";
-import { SELECT_SETTINGS_SQL, parseRuntimeSettings } from "./settings.ts";
+import type { ResolvedNotificationConfig, SettingRow } from "./settings.ts";
+import {
+  SELECT_SETTINGS_SQL,
+  loadNotificationConfig,
+  parseRuntimeSettings,
+} from "./settings.ts";
 
 const SPARK_STEP_SECS = 450;
 const MAX_SPARK_BUCKETS = 48;
+const HOURLY_BUCKET_STEP_SECS = 300;
+const RECENT_WINDOW_SECS = 3600;
+
+export type SampleValueMap = Record<string, number | [number, number]>;
+export type RecentSampleEntry = [ts: number, values: SampleValueMap];
+
+export function parseRecentSamples(
+  raw: string | null | undefined,
+): RecentSampleEntry[] {
+  if (!raw) {
+    return [];
+  }
+
+  return (JSON.parse(raw) as RecentSampleEntry[]).sort((a, b) => a[0] - b[0]);
+}
+
+function compactSamplesToBuckets(
+  entries: readonly RecentSampleEntry[],
+  stepSecs = HOURLY_BUCKET_STEP_SECS,
+): RecentSampleEntry[] {
+  const byBucket = new Map<
+    number,
+    Record<string, [sum: number, count: number, maxAux?: number]>
+  >();
+  for (const [ts, values] of entries) {
+    const bucketTs = Math.floor(ts / stepSecs) * stepSecs;
+    let bucket = byBucket.get(bucketTs);
+    if (!bucket) {
+      bucket = {};
+      byBucket.set(bucketTs, bucket);
+    }
+    for (const [key, entry] of Object.entries(values)) {
+      const val = Array.isArray(entry) ? entry[0] : entry;
+      const aux = Array.isArray(entry) ? entry[1] : undefined;
+      const prev = bucket[key];
+      if (prev) {
+        prev[0] = round1(prev[0] + val);
+        prev[1] += 1;
+        if (aux !== undefined) {
+          prev[2] = prev[2] === undefined ? aux : Math.max(prev[2], aux);
+        }
+      } else {
+        bucket[key] = aux === undefined ? [val, 1] : [val, 1, aux];
+      }
+    }
+  }
+
+  return [...byBucket.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([bucketTs, acc]) => {
+      const averaged: SampleValueMap = {};
+      for (const [key, [sum, count, maxAux]] of Object.entries(acc)) {
+        const avg = round1(sum / count);
+        averaged[key] = maxAux === undefined ? avg : [avg, maxAux];
+      }
+
+      return [bucketTs, averaged] satisfies RecentSampleEntry;
+    });
+}
+
+function updateRecentSamples(
+  raw: string | null | undefined,
+  sampleValues: SampleValueMap,
+  now: number,
+  prevLastSeenAt: number | null,
+): {
+  recentJson: string;
+  flushedHour: { ts: number; valuesJson: string } | null;
+} {
+  const entries = parseRecentSamples(raw);
+  const currHour = Math.floor(now / 3600) * 3600;
+  const prevHour =
+    prevLastSeenAt === null ? null : Math.floor(prevLastSeenAt / 3600) * 3600;
+
+  let flushedHour: { ts: number; valuesJson: string } | null = null;
+  if (prevHour !== null && prevHour < currHour) {
+    const hourEntries = entries.filter(
+      ([ts]) => Math.floor(ts / 3600) * 3600 === prevHour,
+    );
+    if (hourEntries.length > 0) {
+      flushedHour = {
+        ts: prevHour,
+        valuesJson: JSON.stringify(compactSamplesToBuckets(hourEntries)),
+      };
+    }
+  }
+
+  const minuteTs = Math.floor(now / 60) * 60;
+  const minTs = minuteTs - RECENT_WINDOW_SECS;
+  const next = entries.filter(([ts]) => ts >= minTs && ts !== minuteTs);
+  if (Object.keys(sampleValues).length > 0) {
+    next.push([minuteTs, sampleValues]);
+  }
+  next.sort((a, b) => a[0] - b[0]);
+
+  return { recentJson: JSON.stringify(next), flushedHour };
+}
 
 type CompactSparkEntry =
   [sum: number, count: number] | [sum: number, count: number, maxAux: number];
@@ -140,6 +247,7 @@ interface NodeIngestRow {
   grace_secs: number;
   muted_until: number;
   is_public: number;
+  last_seen_at: number | null;
   prev_rx_bytes: number | null;
   prev_tx_bytes: number | null;
   prev_net_at: number | null;
@@ -150,6 +258,8 @@ interface NodeIngestRow {
   traffic_reset_day: number;
   traffic_period_start: number;
   spark_json: string;
+  recent_samples_json: string;
+  monitor_states_json: string;
 }
 
 async function issueNodeToken() {
@@ -259,8 +369,6 @@ export async function rotateNodeToken(
 
 interface ManagedMonitorRow extends MonitorConfigFields {
   muted_until: number;
-  samples_json: string;
-  rollup_json: string;
 }
 
 function buildManagedMonitorStatements(
@@ -270,11 +378,19 @@ function buildManagedMonitorStatements(
   failureThreshold: number,
   specs: readonly NodeMonitorSpec[],
   existing: readonly ManagedMonitorRow[],
+  nodeMonitorStates: MonitorStateMap,
   activeMaintenances: ReturnType<typeof parseActiveMaintenances>,
   now: number,
-): { statements: SqlStatement[]; observations: AlertObservation[] } {
+): {
+  statements: SqlStatement[];
+  observations: AlertObservation[];
+  resetHubMonitorIds: string[];
+  deletedHubMonitorIds: string[];
+} {
   const statements: SqlStatement[] = [];
   const observations: AlertObservation[] = [];
+  const resetHubMonitorIds: string[] = [];
+  const deletedHubMonitorIds: string[] = [];
   const existingById = new Map(existing.map((row) => [row.id, row]));
   const nextIds = new Set<string>();
 
@@ -327,6 +443,18 @@ function buildManagedMonitorStatements(
     };
     if (!prev || !MONITOR_CONFIG_KEYS.every((k) => prev[k] === next[k])) {
       statements.push(...buildMonitorUpsertStatements(next, now, nodeId));
+      if (prev && prev.probe_json !== next.probe_json) {
+        if (next.probe_from === "hub") {
+          resetHubMonitorIds.push(id);
+        } else if (nodeMonitorStates[id]) {
+          nodeMonitorStates[id] = { ...nodeMonitorStates[id], c: null };
+        }
+      }
+      if (prev?.probe_from === "hub" && next.probe_from === "agent") {
+        deletedHubMonitorIds.push(id);
+      } else if (prev?.probe_from === "agent" && next.probe_from === "hub") {
+        delete nodeMonitorStates[id];
+      }
     }
 
     if (spec.from === "agent" && next.enabled === 1 && spec.result) {
@@ -340,16 +468,10 @@ function buildManagedMonitorStatements(
             : round1(spec.result.latency_ms),
         error: spec.result.ok ? null : (spec.result.error ?? "Check failed"),
       };
-      statements.push(
-        buildMonitorResultStatement(
-          {
-            id,
-            samples_json: prev?.samples_json ?? "[]",
-            rollup_json: prev?.rollup_json ?? "{}",
-          },
-          probeRes,
-          now,
-        ),
+      nodeMonitorStates[id] = applyMonitorProbeResult(
+        nodeMonitorStates[id],
+        probeRes,
+        now,
       );
       observations.push({
         incidentKey: `monitor:${id}`,
@@ -371,6 +493,11 @@ function buildManagedMonitorStatements(
 
   for (const prev of existing) {
     if (!nextIds.has(prev.id)) {
+      if (prev.probe_from === "hub") {
+        deletedHubMonitorIds.push(prev.id);
+      } else {
+        delete nodeMonitorStates[prev.id];
+      }
       statements.push(
         {
           sql: "DELETE FROM alert_states WHERE target_type = 'monitor' AND target_id = ?1",
@@ -384,7 +511,12 @@ function buildManagedMonitorStatements(
     }
   }
 
-  return { statements, observations };
+  return {
+    statements,
+    observations,
+    resetHubMonitorIds,
+    deletedHubMonitorIds,
+  };
 }
 
 interface ManagedJobRow {
@@ -647,6 +779,65 @@ function computeNetworkMetrics(
   };
 }
 
+interface IngestContextRow {
+  node_json: string | null;
+  settings_json: string;
+  maint_json: string;
+  alerts_json: string;
+  monitors_json: string | null;
+  jobs_json: string | null;
+}
+
+const INGEST_CONTEXT_SQL = `SELECT
+  (SELECT json_object(
+    'id', id, 'label', label, 'token_hash', token_hash,
+    'interval_secs', interval_secs, 'grace_secs', grace_secs,
+    'muted_until', muted_until, 'is_public', is_public,
+    'last_seen_at', last_seen_at,
+    'prev_rx_bytes', prev_rx_bytes, 'prev_tx_bytes', prev_tx_bytes,
+    'prev_net_at', prev_net_at, 'rx_bps', rx_bps, 'tx_bps', tx_bps,
+    'month_rx_bytes', month_rx_bytes, 'month_tx_bytes', month_tx_bytes,
+    'traffic_reset_day', traffic_reset_day,
+    'traffic_period_start', traffic_period_start,
+    'spark_json', spark_json,
+    'recent_samples_json', recent_samples_json,
+    'monitor_states_json', monitor_states_json
+  ) FROM nodes WHERE id = ?1) AS node_json,
+  (SELECT json_group_array(json_object('key', key, 'value', value))
+   FROM system_settings
+   WHERE key IN ('failure_threshold', 'global_muted_until')) AS settings_json,
+  (SELECT json_group_array(json_object(
+    'id', id, 'title', title, 'body', body,
+    'starts_at', starts_at, 'ends_at', ends_at,
+    'targets_json', targets_json, 'created_at', created_at
+  )) FROM maintenances WHERE starts_at <= ?2 AND ends_at > ?2) AS maint_json,
+  (SELECT json_group_array(json_object(
+    'incident_key', incident_key, 'target_type', target_type,
+    'target_id', target_id, 'label', label, 'state', state,
+    'consecutive_failures', consecutive_failures, 'opened_at', opened_at,
+    'acknowledged_at', acknowledged_at, 'notified_open', notified_open,
+    'last_changed_at', last_changed_at, 'last_summary', last_summary
+  )) FROM alert_states) AS alerts_json,
+  (CASE WHEN ?3 = 1 THEN (
+    SELECT json_group_array(json_object(
+      'id', id, 'name', name, 'probe_from', probe_from,
+      'probe_json', probe_json, 'public_url', public_url,
+      'interval_secs', interval_secs, 'enabled', enabled,
+      'is_public', is_public, 'public_managed', public_managed,
+      'muted_until', muted_until
+    )) FROM monitors WHERE managed_by_node_id = ?1
+  ) END) AS monitors_json,
+  (CASE WHEN ?4 = 1 THEN (
+    SELECT json_group_array(json_object(
+      'key', key, 'label', label, 'schedule', schedule,
+      'muted_until', muted_until, 'created_at', created_at,
+      'started_at', started_at, 'last_run_at', last_run_at,
+      'next_run_at', next_run_at, 'last_status', last_status,
+      'last_duration_ms', last_duration_ms,
+      'last_summary', last_summary, 'last_detail', last_detail
+    )) FROM jobs WHERE managed_by_node_id = ?1
+  ) END) AS jobs_json`;
+
 export async function ingestNodeReport(
   db: SqlDatabase,
   config: LoadedConfig,
@@ -655,88 +846,49 @@ export async function ingestNodeReport(
   enrollHeader?: string,
 ): Promise<{ registered: boolean }> {
   const now = unixNow();
-  const batchQueries: SqlStatement[] = [
-    { sql: SELECT_SETTINGS_SQL },
-    {
-      sql: `SELECT id, label, token_hash, interval_secs, grace_secs, muted_until, is_public,
-                   prev_rx_bytes, prev_tx_bytes, prev_net_at, rx_bps, tx_bps,
-                   month_rx_bytes, month_tx_bytes, traffic_reset_day, traffic_period_start, spark_json
-            FROM nodes WHERE id = ?1`,
-      params: [payload.node_id],
-    },
-    {
-      sql: `SELECT ${ALERT_STATE_COLUMNS} FROM alert_states WHERE target_type = 'node' AND target_id = ?1`,
-      params: [payload.node_id],
-    },
-    { sql: SELECT_ACTIVE_MAINTENANCES_SQL, params: [now] },
-  ];
-  const monitorBatchIdx =
-    payload.monitors === undefined ? -1 : batchQueries.length;
-  if (payload.monitors !== undefined) {
-    batchQueries.push(
-      {
-        sql: `SELECT id, name, probe_from, probe_json, public_url, interval_secs,
-                     enabled, is_public, public_managed, muted_until, samples_json, rollup_json
-              FROM monitors WHERE managed_by_node_id = ?1`,
-        params: [payload.node_id],
-      },
-      {
-        sql: `SELECT ${ALERT_STATE_COLUMNS} FROM alert_states
-              WHERE target_type = 'monitor'
-                AND target_id IN (SELECT id FROM monitors WHERE managed_by_node_id = ?1)`,
-        params: [payload.node_id],
-      },
-    );
-  }
-  const jobBatchIdx = payload.jobs === undefined ? -1 : batchQueries.length;
-  if (payload.jobs !== undefined) {
-    batchQueries.push(
-      {
-        sql: `SELECT key, label, schedule, muted_until, created_at,
-                     started_at, last_run_at, next_run_at, last_status, last_duration_ms,
-                     last_summary, last_detail
-              FROM jobs WHERE managed_by_node_id = ?1`,
-        params: [payload.node_id],
-      },
-      {
-        sql: `SELECT ${ALERT_STATE_COLUMNS} FROM alert_states
-              WHERE target_type = 'job'
-                AND target_id IN (SELECT key FROM jobs WHERE managed_by_node_id = ?1)`,
-        params: [payload.node_id],
-      },
-    );
-  }
-
-  const [incomingHash, batchResults] = await Promise.all([
+  const [incomingHash, ctxRow] = await Promise.all([
     sha256Hex(bearerToken),
-    db.allBatch(batchQueries),
+    db.first<IngestContextRow>(INGEST_CONTEXT_SQL, [
+      payload.node_id,
+      now,
+      payload.monitors === undefined ? 0 : 1,
+      payload.jobs === undefined ? 0 : 1,
+    ]),
   ]);
-  const settingRows = batchResults[0] as SettingRow[];
-  const nodeRows = batchResults[1] as NodeIngestRow[];
-  const existingAlertStates = batchResults[2] as AlertStateRow[];
-  const activeMaintenanceRows = batchResults[3] as MaintenanceRow[];
-  const managedMonitorRows = (
-    monitorBatchIdx >= 0 ? batchResults[monitorBatchIdx] : []
-  ) as ManagedMonitorRow[];
-  const existingMonitorAlertStates = (
-    monitorBatchIdx >= 0 ? batchResults[monitorBatchIdx + 1] : []
-  ) as AlertStateRow[];
-  const managedJobRows = (
-    jobBatchIdx >= 0 ? batchResults[jobBatchIdx] : []
-  ) as ManagedJobRow[];
-  const existingJobAlertStates = (
-    jobBatchIdx >= 0 ? batchResults[jobBatchIdx + 1] : []
-  ) as AlertStateRow[];
+
+  const existing = ctxRow?.node_json
+    ? (JSON.parse(ctxRow.node_json) as NodeIngestRow)
+    : null;
+  const hotSettingRows = ctxRow?.settings_json
+    ? (JSON.parse(ctxRow.settings_json) as SettingRow[])
+    : [];
+  const activeMaintenanceRows = ctxRow?.maint_json
+    ? (JSON.parse(ctxRow.maint_json) as MaintenanceRow[])
+    : [];
+  const allAlertStates = ctxRow?.alerts_json
+    ? (JSON.parse(ctxRow.alerts_json) as AlertStateRow[])
+    : [];
+  const managedMonitorRows = ctxRow?.monitors_json
+    ? (JSON.parse(ctxRow.monitors_json) as ManagedMonitorRow[])
+    : [];
+  const managedJobRows = ctxRow?.jobs_json
+    ? (JSON.parse(ctxRow.jobs_json) as ManagedJobRow[])
+    : [];
   const activeMaintenances = parseActiveMaintenances(activeMaintenanceRows);
 
-  const settings = parseRuntimeSettings(settingRows, config);
-  const existing = nodeRows[0] ?? null;
+  let fullSettingsCache: ReturnType<typeof parseRuntimeSettings> | null = null;
+  let settings = parseRuntimeSettings(hotSettingRows, config);
 
   if (existing) {
     if (!(await timingSafeEqualText(incomingHash, existing.token_hash))) {
       throw httpError(401, "Invalid node token");
     }
   } else {
+    fullSettingsCache = parseRuntimeSettings(
+      await db.all<SettingRow>(SELECT_SETTINGS_SQL),
+      config,
+    );
+    settings = fullSettingsCache;
     if (!settings.autoRegister) {
       throw httpError(
         401,
@@ -809,6 +961,13 @@ export async function ingestNodeReport(
       item.loss_pct === undefined ? val : [val, round1(item.loss_pct)];
   }
   const sparkJson = appendNodeSpark(existing?.spark_json, sampleValues, now);
+  const { recentJson, flushedHour } = updateRecentSamples(
+    existing?.recent_samples_json,
+    sampleValues,
+    now,
+    existing?.last_seen_at ?? null,
+  );
+  const nodeMonitorStates = parseMonitorStateMap(existing?.monitor_states_json);
 
   const systemJson = payload.system ? JSON.stringify(payload.system) : null;
   const mountsJson = JSON.stringify(mounts);
@@ -819,6 +978,50 @@ export async function ingestNodeReport(
   const agentVersion = payload.agent_version ?? null;
 
   const statements: SqlStatement[] = [];
+  let monitorStatements: SqlStatement[] = [];
+  let monitorObservations: AlertObservation[] = [];
+  if (payload.monitors !== undefined) {
+    const managed = buildManagedMonitorStatements(
+      nodeId,
+      intervalSecs,
+      graceSecs,
+      settings.failureThreshold,
+      payload.monitors,
+      managedMonitorRows,
+      nodeMonitorStates,
+      activeMaintenances,
+      now,
+    );
+    monitorStatements = managed.statements;
+    monitorObservations = managed.observations;
+    if (
+      managed.resetHubMonitorIds.length > 0 ||
+      managed.deletedHubMonitorIds.length > 0
+    ) {
+      const stateRow = await db.first<{ states_json: string }>(
+        HUB_MONITOR_STATES_SQL,
+      );
+      const hubStates = parseMonitorStateMap(stateRow?.states_json);
+      let hubDirty = false;
+      for (const id of managed.resetHubMonitorIds) {
+        if (hubStates[id]) {
+          hubStates[id] = { ...hubStates[id], c: null };
+          hubDirty = true;
+        }
+      }
+      for (const id of managed.deletedHubMonitorIds) {
+        if (Object.hasOwn(hubStates, id)) {
+          delete hubStates[id];
+          hubDirty = true;
+        }
+      }
+      if (hubDirty) {
+        monitorStatements.push(buildHubMonitorStatesUpsertStatement(hubStates));
+      }
+    }
+  }
+  const monitorStatesJson = JSON.stringify(nodeMonitorStates);
+
   if (existing) {
     const sets: string[] = [
       "interval_secs = ?1",
@@ -839,7 +1042,9 @@ export async function ingestNodeReport(
       "series_json = ?16",
       "info_json = ?17",
       "spark_json = ?18",
-      "agent_version = COALESCE(?19, agent_version)",
+      "recent_samples_json = ?19",
+      "monitor_states_json = ?20",
+      "agent_version = COALESCE(?21, agent_version)",
     ];
     const params: SqlParam[] = [
       intervalSecs,
@@ -860,6 +1065,8 @@ export async function ingestNodeReport(
       seriesJson,
       infoJson,
       sparkJson,
+      recentJson,
+      monitorStatesJson,
       agentVersion,
     ];
     if (label !== existing.label) {
@@ -881,8 +1088,9 @@ export async function ingestNodeReport(
               id, label, token_hash, interval_secs, grace_secs, is_public, public_managed, sort_order, created_at,
               last_seen_at, prev_rx_bytes, prev_tx_bytes, prev_net_at,
               rx_bps, tx_bps, month_rx_bytes, month_tx_bytes, traffic_period_start,
-              system_json, mounts_json, checks_json, series_json, info_json, spark_json, agent_version
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, COALESCE((SELECT MAX(sort_order) + 1 FROM nodes), 0), ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)`,
+              system_json, mounts_json, checks_json, series_json, info_json, spark_json,
+              recent_samples_json, monitor_states_json, agent_version
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, COALESCE((SELECT MAX(sort_order) + 1 FROM nodes), 0), ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)`,
       params: [
         nodeId,
         label,
@@ -907,25 +1115,13 @@ export async function ingestNodeReport(
         seriesJson,
         infoJson,
         sparkJson,
+        recentJson,
+        monitorStatesJson,
         agentVersion,
       ],
     });
   }
-  let monitorObservations: AlertObservation[] = [];
-  if (payload.monitors !== undefined) {
-    const managed = buildManagedMonitorStatements(
-      nodeId,
-      intervalSecs,
-      graceSecs,
-      settings.failureThreshold,
-      payload.monitors,
-      managedMonitorRows,
-      activeMaintenances,
-      now,
-    );
-    statements.push(...managed.statements);
-    monitorObservations = managed.observations;
-  }
+  statements.push(...monitorStatements);
   let jobObservations: AlertObservation[] = [];
   if (payload.jobs !== undefined) {
     const managedJobs = buildManagedJobStatements(
@@ -938,10 +1134,10 @@ export async function ingestNodeReport(
     jobObservations = managedJobs.observations;
   }
 
-  if (Object.keys(sampleValues).length > 0) {
+  if (flushedHour) {
     statements.push({
       sql: "INSERT OR REPLACE INTO node_samples (node_id, ts, values_json) VALUES (?1, ?2, ?3)",
-      params: [nodeId, Math.floor(now / 60) * 60, JSON.stringify(sampleValues)],
+      params: [nodeId, flushedHour.ts, flushedHour.valuesJson],
     });
   }
 
@@ -993,10 +1189,22 @@ export async function ingestNodeReport(
       ),
   ];
 
+  const existingAlertStates = allAlertStates.filter(
+    (s) => s.target_type === "node" && s.target_id === nodeId,
+  );
+  let notificationsPromise: Promise<ResolvedNotificationConfig> | null = null;
+  function getNotifications() {
+    if (fullSettingsCache) {
+      return Promise.resolve(fullSettingsCache.notifications);
+    }
+
+    return (notificationsPromise ??= loadNotificationConfig(db, config));
+  }
+
   statements.push(
     ...(await buildAlertStatements(
       config.publicBaseUrl,
-      settings.notifications,
+      getNotifications,
       observations,
       existingAlertStates,
       settings.globalMutedUntil,
@@ -1005,10 +1213,16 @@ export async function ingestNodeReport(
     )),
   );
   if (monitorObservations.length > 0) {
+    const observedMonitorIds = new Set(
+      monitorObservations.map((obs) => obs.targetId),
+    );
+    const existingMonitorAlertStates = allAlertStates.filter(
+      (s) => s.target_type === "monitor" && observedMonitorIds.has(s.target_id),
+    );
     statements.push(
       ...(await buildAlertStatements(
         config.publicBaseUrl,
-        settings.notifications,
+        getNotifications,
         monitorObservations,
         existingMonitorAlertStates,
         settings.globalMutedUntil,
@@ -1018,10 +1232,14 @@ export async function ingestNodeReport(
     );
   }
   if (jobObservations.length > 0) {
+    const observedJobKeys = new Set(jobObservations.map((obs) => obs.targetId));
+    const existingJobAlertStates = allAlertStates.filter(
+      (s) => s.target_type === "job" && observedJobKeys.has(s.target_id),
+    );
     statements.push(
       ...(await buildAlertStatements(
         config.publicBaseUrl,
-        settings.notifications,
+        getNotifications,
         jobObservations,
         existingJobAlertStates,
         settings.globalMutedUntil,

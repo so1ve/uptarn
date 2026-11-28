@@ -41,13 +41,24 @@ import {
   buildPublicMaintenances,
   toMaintenanceSummary,
 } from "./maintenances.ts";
-import type { MonitorRow } from "./monitors.ts";
-import {
-  parseMonitorProbe,
-  parseMonitorRollups,
-  parseMonitorSamples,
+import type {
+  CompactMonitorRuntime,
+  MonitorRow,
+  MonitorStateMap,
 } from "./monitors.ts";
-import { parseNodeSpark, trafficPeriodStart } from "./nodes.ts";
+import {
+  HUB_MONITOR_STATES_SQL,
+  parseMonitorProbe,
+  parseMonitorRuntimeRollups,
+  parseMonitorRuntimeSamples,
+  parseMonitorStateMap,
+} from "./monitors.ts";
+import type { RecentSampleEntry } from "./nodes.ts";
+import {
+  parseNodeSpark,
+  parseRecentSamples,
+  trafficPeriodStart,
+} from "./nodes.ts";
 import type { SettingRow } from "./settings.ts";
 import {
   SELECT_SETTINGS_SQL,
@@ -83,11 +94,11 @@ interface SnapshotNodeRow extends NodeCoreRow {
   traffic_reset_day: number;
   traffic_period_start: number;
   info_json: string;
+  monitor_states_json: string;
   agent_version: string | null;
 }
 
 interface RawNodeSample {
-  node_id: string;
   ts: number;
   values_json: string;
 }
@@ -365,44 +376,52 @@ function downsampleSeries(
   return buckets;
 }
 
-function groupNodeSamples(
-  rows: readonly RawNodeSample[],
-  allowedKeysByNode: Map<string, Set<string>>,
+function buildHistoryFromEntries(
+  entries: readonly RecentSampleEntry[],
+  allowed: ReadonlySet<string>,
+  minTs: number,
   maxPoints = MAX_DETAIL_POINTS,
-): Map<string, Record<string, SeriesPoint[]>> {
-  const byNode = new Map<string, Record<string, SeriesPoint[]>>();
-  for (const row of rows) {
-    const allowed = allowedKeysByNode.get(row.node_id);
-    if (!allowed || allowed.size === 0) {
-      continue;
+): Record<string, SeriesPoint[]> {
+  if (allowed.size === 0) {
+    return {};
+  }
+  const byTs = new Map<number, RecentSampleEntry[1]>();
+  for (const [ts, values] of entries) {
+    if (ts >= minTs) {
+      byTs.set(ts, values);
     }
-    const parsed = JSON.parse(row.values_json) as Record<
-      string,
-      number | [number, number]
-    >;
-    let hist = byNode.get(row.node_id);
-    if (!hist) {
-      hist = {};
-      byNode.set(row.node_id, hist);
-    }
-    for (const [key, entry] of Object.entries(parsed)) {
+  }
+  const hist: Record<string, SeriesPoint[]> = {};
+  for (const [ts, values] of [...byTs.entries()].sort((a, b) => a[0] - b[0])) {
+    for (const [key, entry] of Object.entries(values)) {
       if (allowed.has(key)) {
         (hist[key] ??= []).push(
           Array.isArray(entry)
-            ? { ts: row.ts, value: entry[0], aux: entry[1] }
-            : { ts: row.ts, value: entry, aux: null },
+            ? { ts, value: entry[0], aux: entry[1] }
+            : { ts, value: entry, aux: null },
         );
       }
     }
   }
-  for (const hist of byNode.values()) {
-    for (const [key, pts] of Object.entries(hist)) {
-      pts.sort((a, b) => a.ts - b.ts);
-      hist[key] = downsampleSeries(pts, maxPoints);
-    }
+  for (const [key, pts] of Object.entries(hist)) {
+    hist[key] = downsampleSeries(pts, maxPoints);
   }
 
-  return byNode;
+  return hist;
+}
+
+function resolveMonitorRuntime(
+  row: Pick<MonitorRow, "id" | "probe_from" | "managed_by_node_id">,
+  hubStates: MonitorStateMap,
+  nodeStatesById: ReadonlyMap<string, MonitorStateMap>,
+): CompactMonitorRuntime | undefined {
+  if (row.probe_from === "hub") {
+    return hubStates[row.id];
+  }
+
+  return row.managed_by_node_id
+    ? nodeStatesById.get(row.managed_by_node_id)?.[row.id]
+    : undefined;
 }
 
 const buildAllowedSeriesKeys = (
@@ -445,6 +464,7 @@ export async function getDashboardSnapshot(
     passkeyRows,
     nodeRows,
     monitorRows,
+    hubStateRows,
     jobRows,
     incidents,
     incidentReportRows,
@@ -459,10 +479,11 @@ export async function getDashboardSnapshot(
     {
       sql: `SELECT id, label, group_name, is_public, public_managed, primary_mount, interval_secs, grace_secs, muted_until, created_at,
                    last_seen_at, prev_net_at, rx_bps, tx_bps, month_rx_bytes, month_tx_bytes, traffic_reset_day, traffic_period_start,
-                   system_json, mounts_json, checks_json, series_json, info_json, spark_json, agent_version
+                   system_json, mounts_json, checks_json, series_json, info_json, spark_json, monitor_states_json, agent_version
             FROM nodes ORDER BY sort_order ASC, id ASC`,
     },
     { sql: "SELECT * FROM monitors ORDER BY sort_order ASC, name ASC" },
+    { sql: HUB_MONITOR_STATES_SQL },
     { sql: "SELECT * FROM jobs ORDER BY key ASC" },
     {
       sql: `SELECT incident_key, target_type, target_id, label, state, consecutive_failures, opened_at, acknowledged_at, last_changed_at, last_summary
@@ -488,6 +509,7 @@ export async function getDashboardSnapshot(
     (Omit<PasskeySummary, "backed_up"> & { backed_up: number })[],
     SnapshotNodeRow[],
     MonitorRow[],
+    { states_json: string }[],
     JobRow[],
     IncidentSummary[],
     IncidentReportRow[],
@@ -555,8 +577,20 @@ export async function getDashboardSnapshot(
     };
   });
 
+  const hubMonitorStates = parseMonitorStateMap(hubStateRows[0]?.states_json);
+  const nodeMonitorStatesById = new Map<string, MonitorStateMap>(
+    nodeRows.map((row) => [
+      row.id,
+      parseMonitorStateMap(row.monitor_states_json),
+    ]),
+  );
+
   const monitors: MonitorSummary[] = monitorRows.map((row) => {
-    const samples = parseMonitorSamples(row.samples_json);
+    const runtime = resolveMonitorRuntime(
+      row,
+      hubMonitorStates,
+      nodeMonitorStatesById,
+    );
 
     return {
       id: row.id,
@@ -570,13 +604,13 @@ export async function getDashboardSnapshot(
       public_managed: row.public_managed === 1,
       managed_by_node_id: row.managed_by_node_id,
       muted_until: row.muted_until,
-      last_checked_at: row.last_checked_at,
-      last_status: monitorStatus(row.last_status),
-      last_http_status: row.last_http_status,
-      last_latency_ms: row.last_latency_ms,
-      last_error: row.last_error,
-      samples,
-      rollups: parseMonitorRollups(row.rollup_json),
+      last_checked_at: runtime?.c ?? null,
+      last_status: monitorStatus(runtime?.s ?? null),
+      last_http_status: runtime?.h ?? null,
+      last_latency_ms: runtime?.l ?? null,
+      last_error: runtime?.e ?? null,
+      samples: parseMonitorRuntimeSamples(runtime),
+      rollups: parseMonitorRuntimeRollups(runtime),
     };
   });
 
@@ -624,30 +658,69 @@ export async function getNodeHistory(
   nodeId: string,
   windowSecs: number,
 ): Promise<NodeHistoryResponse | null> {
-  const [nodeRows, nodeSampleRows] = (await db.allBatch([
-    {
-      sql: "SELECT id, series_json FROM nodes WHERE id = ?1",
-      params: [nodeId],
-    },
-    {
-      sql: "SELECT node_id, ts, values_json FROM node_samples WHERE node_id = ?1 AND ts >= ?2",
-      params: [nodeId, unixNow() - windowSecs],
-    },
-  ])) as [{ id: string; series_json: string }[], RawNodeSample[]];
+  const now = unixNow();
+  const minTs = now - windowSecs;
+  let nodeRow: {
+    id: string;
+    series_json: string;
+    recent_samples_json: string;
+  } | null;
+  let hourlyRows: RawNodeSample[] = [];
 
-  const nodeRow = nodeRows[0];
+  if (windowSecs <= 3600) {
+    nodeRow = await db.first<{
+      id: string;
+      series_json: string;
+      recent_samples_json: string;
+    }>("SELECT id, series_json, recent_samples_json FROM nodes WHERE id = ?1", [
+      nodeId,
+    ]);
+  } else {
+    const minHourTs = Math.floor(minTs / 3600) * 3600;
+    const [nodeRows, sampleRows] = (await db.allBatch([
+      {
+        sql: "SELECT id, series_json, recent_samples_json FROM nodes WHERE id = ?1",
+        params: [nodeId],
+      },
+      {
+        sql: "SELECT ts, values_json FROM node_samples WHERE node_id = ?1 AND ts >= ?2 ORDER BY ts ASC",
+        params: [nodeId, minHourTs],
+      },
+    ])) as [
+      { id: string; series_json: string; recent_samples_json: string }[],
+      RawNodeSample[],
+    ];
+    nodeRow = nodeRows[0] ?? null;
+    hourlyRows = sampleRows;
+  }
+
   if (!nodeRow) {
     return null;
   }
   const allowed = buildAllowedSeriesKeys(
     JSON.parse(nodeRow.series_json) as SeriesSnapshot[],
   );
-  const history =
-    groupNodeSamples(
-      nodeSampleRows,
-      new Map([[nodeId, allowed]]),
-      MAX_DETAIL_POINTS,
-    ).get(nodeId) ?? {};
+  const entries: RecentSampleEntry[] = [];
+  const flushedHours = new Set<number>();
+  for (const row of hourlyRows) {
+    flushedHours.add(row.ts);
+    const parsed = JSON.parse(row.values_json) as RecentSampleEntry[];
+    if (Array.isArray(parsed)) {
+      entries.push(...parsed);
+    }
+  }
+  for (const entry of parseRecentSamples(nodeRow.recent_samples_json)) {
+    if (!flushedHours.has(Math.floor(entry[0] / 3600) * 3600)) {
+      entries.push(entry);
+    }
+  }
+
+  const history = buildHistoryFromEntries(
+    entries,
+    allowed,
+    minTs,
+    MAX_DETAIL_POINTS,
+  );
 
   return { node_id: nodeId, window_secs: windowSecs, history };
 }
@@ -661,6 +734,8 @@ export async function getPublicStatusSnapshot(
     settingRows,
     passkeyCountRows,
     monitorRows,
+    hubStateRows,
+    agentMonitorStateRows,
     nodeRows,
     openAlertStates,
     recentAlertEvents,
@@ -671,8 +746,16 @@ export async function getPublicStatusSnapshot(
     { sql: SELECT_SETTINGS_SQL },
     { sql: "SELECT COUNT(*) AS count FROM admin_passkeys" },
     {
-      sql: `SELECT id, name, group_name, probe_json, public_url, enabled, last_checked_at, last_status, last_http_status, last_latency_ms, samples_json, rollup_json
+      sql: `SELECT id, name, group_name, probe_from, probe_json, managed_by_node_id, public_url, enabled
             FROM monitors WHERE is_public = 1 ORDER BY sort_order ASC, name ASC`,
+    },
+    { sql: HUB_MONITOR_STATES_SQL },
+    {
+      sql: `SELECT id, monitor_states_json FROM nodes
+            WHERE id IN (
+              SELECT DISTINCT managed_by_node_id FROM monitors
+              WHERE is_public = 1 AND probe_from = 'agent' AND managed_by_node_id IS NOT NULL
+            )`,
     },
     {
       sql: `SELECT id, label, group_name, primary_mount, interval_secs, grace_secs, last_seen_at, system_json, mounts_json, checks_json, series_json, spark_json
@@ -704,6 +787,8 @@ export async function getPublicStatusSnapshot(
     SettingRow[],
     { count: number }[],
     MonitorRow[],
+    { states_json: string }[],
+    { id: string; monitor_states_json: string }[],
     NodeCoreRow[],
     PublicAlertStateRow[],
     PublicAlertEventRow[],
@@ -713,6 +798,13 @@ export async function getPublicStatusSnapshot(
   ];
 
   const settings = parseRuntimeSettings(settingRows, config);
+  const hubMonitorStates = parseMonitorStateMap(hubStateRows[0]?.states_json);
+  const agentMonitorStatesByNode = new Map<string, MonitorStateMap>(
+    agentMonitorStateRows.map((row) => [
+      row.id,
+      parseMonitorStateMap(row.monitor_states_json),
+    ]),
+  );
 
   const publicMonitorsById = new Map<
     string,
@@ -720,8 +812,13 @@ export async function getPublicStatusSnapshot(
   >();
   const monitors = monitorRows.map((row, idx) => {
     const key = `m${idx}`;
-    const status = monitorStatus(row.last_status);
-    const allSamples = parseMonitorSamples(row.samples_json);
+    const runtime = resolveMonitorRuntime(
+      row,
+      hubMonitorStates,
+      agentMonitorStatesByNode,
+    );
+    const status = monitorStatus(runtime?.s ?? null);
+    const allSamples = parseMonitorRuntimeSamples(runtime);
     const probe = parseMonitorProbe(row.probe_json);
     publicMonitorsById.set(row.id, {
       key,
@@ -736,19 +833,19 @@ export async function getPublicStatusSnapshot(
       has_latency: probe.type !== "exec",
       public_url: row.public_url,
       enabled: row.enabled === 1,
-      last_checked_at: row.last_checked_at,
+      last_checked_at: runtime?.c ?? null,
       last_status: status,
-      last_latency_ms: row.last_latency_ms,
+      last_latency_ms: runtime?.l ?? null,
       status_detail:
         status === "fail"
-          ? row.last_http_status
-            ? `HTTP ${row.last_http_status}`
+          ? runtime?.h
+            ? `HTTP ${runtime.h}`
             : probe.type === "exec"
               ? "Failed"
               : "Unreachable"
           : null,
       samples: allSamples.slice(-36),
-      rollups: parseMonitorRollups(row.rollup_json),
+      rollups: parseMonitorRuntimeRollups(runtime),
     };
   });
 

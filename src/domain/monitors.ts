@@ -39,50 +39,20 @@ export interface MonitorRow extends MonitorConfigFields {
   managed_by_node_id: string | null;
   muted_until: number;
   created_at: number;
-  last_checked_at: number | null;
-  last_status: string | null;
-  last_http_status: number | null;
-  last_latency_ms: number | null;
-  last_error: string | null;
-  samples_json: string;
-  rollup_json: string;
 }
 
 export const parseMonitorProbe = (raw: string): MonitorProbe =>
   JSON.parse(raw) as MonitorProbe;
 
-type CompactMonitorSample = [ts: number, ok: 0 | 1, latency_ms: number | null];
+export type CompactMonitorSample = [
+  ts: number,
+  ok: 0 | 1,
+  latency_ms: number | null,
+];
 
 export const MAX_MONITOR_SAMPLES = 48;
 
-export function parseMonitorSamples(
-  raw: string | null | undefined,
-): MonitorSample[] {
-  if (!raw) {
-    return [];
-  }
-
-  return (JSON.parse(raw) as CompactMonitorSample[])
-    .map(([ts, ok, latency_ms]) => ({ ts, ok: ok === 1, latency_ms }))
-    .sort((a, b) => a.ts - b.ts);
-}
-
-export function appendMonitorSample(
-  raw: string | null | undefined,
-  sample: MonitorSample,
-  limit = MAX_MONITOR_SAMPLES,
-): string {
-  const next = parseMonitorSamples(raw).filter((s) => s.ts !== sample.ts);
-  next.push(sample);
-  next.sort((a, b) => a.ts - b.ts);
-  const compact: CompactMonitorSample[] = next
-    .slice(-limit)
-    .map((s) => [s.ts, s.ok ? 1 : 0, s.latency_ms]);
-
-  return JSON.stringify(compact);
-}
-
-type CompactRollupBucket = [
+export type CompactRollupBucket = [
   ts: number,
   ok: number,
   total: number,
@@ -90,10 +60,76 @@ type CompactRollupBucket = [
   ms_cnt: number,
 ];
 
-interface CompactRollups {
+export interface CompactRollups {
   m30?: CompactRollupBucket[];
   h6?: CompactRollupBucket[];
   d1?: CompactRollupBucket[];
+}
+
+export interface CompactMonitorRuntime {
+  /**
+   * Last_checked_at
+   */
+  c: number | null;
+  /**
+   * Last_status
+   */
+  s: "ok" | "fail" | null;
+  /**
+   * Last_http_status
+   */
+  h: number | null;
+  /**
+   * Last_latency_ms
+   */
+  l: number | null;
+  /**
+   * Last_error
+   */
+  e: string | null;
+  /**
+   * Compact recent samples
+   */
+  p: CompactMonitorSample[];
+  /**
+   * Compact rollup buckets
+   */
+  r: CompactRollups;
+}
+
+export type MonitorStateMap = Record<string, CompactMonitorRuntime>;
+
+export const HUB_MONITOR_STATES_SQL =
+  "SELECT states_json FROM monitor_states WHERE scope = 'hub'";
+
+export function parseMonitorStateMap(
+  raw: string | null | undefined,
+): MonitorStateMap {
+  if (!raw) {
+    return {};
+  }
+
+  return JSON.parse(raw) as MonitorStateMap;
+}
+
+export const buildHubMonitorStatesUpsertStatement = (
+  states: MonitorStateMap,
+): SqlStatement => ({
+  sql: `INSERT INTO monitor_states (scope, states_json) VALUES ('hub', ?1)
+          ON CONFLICT(scope) DO UPDATE SET states_json = excluded.states_json`,
+  params: [JSON.stringify(states)],
+});
+
+export function parseMonitorRuntimeSamples(
+  runtime: CompactMonitorRuntime | undefined,
+): MonitorSample[] {
+  if (!runtime?.p || runtime.p.length === 0) {
+    return [];
+  }
+
+  return runtime.p
+    .map(([ts, ok, latency_ms]) => ({ ts, ok: ok === 1, latency_ms }))
+    .sort((a, b) => a.ts - b.ts);
 }
 
 const ROLLUP_SPECS = [
@@ -102,12 +138,37 @@ const ROLLUP_SPECS = [
   { key: "d1", step: 86_400, limit: 30 },
 ] as const;
 
-function addSampleToCompact(
-  rollup: CompactRollups,
+function appendCompactSample(
+  prev: readonly CompactMonitorSample[] | undefined,
+  sample: MonitorSample,
+  limit = MAX_MONITOR_SAMPLES,
+): CompactMonitorSample[] {
+  const next: CompactMonitorSample[] = (prev ?? []).filter(
+    (s) => s[0] !== sample.ts,
+  );
+  next.push([sample.ts, sample.ok ? 1 : 0, sample.latency_ms]);
+  next.sort((a, b) => a[0] - b[0]);
+
+  return next.slice(-limit);
+}
+
+function appendCompactRollups(
+  prev: CompactRollups | undefined,
   ts: number,
   ok: boolean,
   latencyMs: number | null,
-): void {
+): CompactRollups {
+  const rollup: CompactRollups = {
+    ...(prev?.m30
+      ? { m30: prev.m30.map((b) => [...b] as CompactRollupBucket) }
+      : {}),
+    ...(prev?.h6
+      ? { h6: prev.h6.map((b) => [...b] as CompactRollupBucket) }
+      : {}),
+    ...(prev?.d1
+      ? { d1: prev.d1.map((b) => [...b] as CompactRollupBucket) }
+      : {}),
+  };
   for (const { key, step, limit } of ROLLUP_SPECS) {
     const bucketTs = Math.floor(ts / step) * step;
     const minTs = bucketTs - (limit - 1) * step;
@@ -128,19 +189,8 @@ function addSampleToCompact(
     list.sort((a, b) => a[0] - b[0]);
     rollup[key] = list.slice(-limit);
   }
-}
 
-const loadCompactRollups = (raw: string | null | undefined): CompactRollups =>
-  raw ? (JSON.parse(raw) as CompactRollups) : {};
-
-export function appendMonitorRollup(
-  rawRollup: string | null | undefined,
-  sample: MonitorSample,
-): string {
-  const rollup = loadCompactRollups(rawRollup);
-  addSampleToCompact(rollup, sample.ts, sample.ok, sample.latency_ms);
-
-  return JSON.stringify(rollup);
+  return rollup;
 }
 
 const toRollupBuckets = (
@@ -155,15 +205,15 @@ const toRollupBuckets = (
     }))
     .sort((a, b) => a.ts - b.ts);
 
-export function parseMonitorRollups(
-  raw: string | null | undefined,
+export function parseMonitorRuntimeRollups(
+  runtime: CompactMonitorRuntime | undefined,
 ): MonitorRollups {
-  const compact = loadCompactRollups(raw);
+  const compact = runtime?.r;
 
   return {
-    m30: toRollupBuckets(compact.m30),
-    h6: toRollupBuckets(compact.h6),
-    d1: toRollupBuckets(compact.d1),
+    m30: toRollupBuckets(compact?.m30),
+    h6: toRollupBuckets(compact?.h6),
+    d1: toRollupBuckets(compact?.d1),
   };
 }
 
@@ -187,57 +237,26 @@ export function monitorOkSummary(kind: MonitorKind, res: ProbeResult): string {
   return res.latencyMs === null ? "OK" : `OK in ${res.latencyMs} ms`;
 }
 
-export function buildMonitorResultStatement(
-  monitor: Pick<MonitorRow, "id" | "samples_json" | "rollup_json">,
+export function applyMonitorProbeResult(
+  prev: CompactMonitorRuntime | undefined,
   res: ProbeResult,
   now: number,
   options: { updateCheckedAt?: boolean } = {},
-): SqlStatement {
+): CompactMonitorRuntime {
   const sampleBucketTs = Math.floor(now / 30) * 30;
-  const sample: MonitorSample = {
-    ts: sampleBucketTs,
-    ok: res.ok,
-    latency_ms: res.latencyMs,
-  };
-  const samplesJson = appendMonitorSample(monitor.samples_json, sample);
-  const rollupJson = appendMonitorRollup(monitor.rollup_json, {
-    ...sample,
-    ts: now,
-  });
-
-  if (options.updateCheckedAt === false) {
-    return {
-      sql: `UPDATE monitors SET
-              last_status = ?1, last_http_status = ?2,
-              last_latency_ms = ?3, last_error = ?4, samples_json = ?5, rollup_json = ?6
-            WHERE id = ?7`,
-      params: [
-        res.ok ? "ok" : "fail",
-        res.httpStatus,
-        res.latencyMs,
-        res.error,
-        samplesJson,
-        rollupJson,
-        monitor.id,
-      ],
-    };
-  }
 
   return {
-    sql: `UPDATE monitors SET
-            last_checked_at = ?1, last_status = ?2, last_http_status = ?3,
-            last_latency_ms = ?4, last_error = ?5, samples_json = ?6, rollup_json = ?7
-          WHERE id = ?8`,
-    params: [
-      now,
-      res.ok ? "ok" : "fail",
-      res.httpStatus,
-      res.latencyMs,
-      res.error,
-      samplesJson,
-      rollupJson,
-      monitor.id,
-    ],
+    c: options.updateCheckedAt === false ? (prev?.c ?? null) : now,
+    s: res.ok ? "ok" : "fail",
+    h: res.httpStatus,
+    l: res.latencyMs,
+    e: res.error,
+    p: appendCompactSample(prev?.p, {
+      ts: sampleBucketTs,
+      ok: res.ok,
+      latency_ms: res.latencyMs,
+    }),
+    r: appendCompactRollups(prev?.r, now, res.ok, res.latencyMs),
   };
 }
 
@@ -253,11 +272,6 @@ export function buildMonitorUpsertStatements(
             (id, name, group_name, probe_from, probe_json, public_url, interval_secs, enabled, is_public, public_managed, managed_by_node_id, sort_order, created_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, COALESCE((SELECT MAX(sort_order) + 1 FROM monitors), 0), ?12)
             ON CONFLICT(id) DO UPDATE SET
-              last_checked_at = CASE
-                WHEN monitors.probe_json != excluded.probe_json
-                THEN NULL
-                ELSE monitors.last_checked_at
-              END,
               name = excluded.name,
               group_name = CASE
                 WHEN excluded.managed_by_node_id IS NULL
@@ -305,17 +319,21 @@ export function buildMonitorUpsertStatements(
 export async function assertMonitorHubManaged(
   db: SqlDatabase,
   monitorId: string,
-): Promise<void> {
-  const existing = await db.first<{ managed_by_node_id: string | null }>(
-    "SELECT managed_by_node_id FROM monitors WHERE id = ?1",
-    [monitorId],
-  );
+): Promise<{ probe_json: string } | null> {
+  const existing = await db.first<{
+    managed_by_node_id: string | null;
+    probe_json: string;
+  }>("SELECT managed_by_node_id, probe_json FROM monitors WHERE id = ?1", [
+    monitorId,
+  ]);
   if (existing?.managed_by_node_id) {
     throw httpError(
       409,
       `Monitor "${monitorId}" is managed by node "${existing.managed_by_node_id}"`,
     );
   }
+
+  return existing ? { probe_json: existing.probe_json } : null;
 }
 
 export async function upsertMonitor(
@@ -323,7 +341,7 @@ export async function upsertMonitor(
   raw: MonitorInput | unknown,
 ): Promise<string> {
   const parsed = parseMonitorInput(raw);
-  await assertMonitorHubManaged(db, parsed.id);
+  const existing = await assertMonitorHubManaged(db, parsed.id);
   const probe: MonitorProbe = {
     from: "hub",
     type: "http",
@@ -334,24 +352,34 @@ export async function upsertMonitor(
     expected_body: parsed.expected_body,
     timeout_ms: parsed.timeout_ms,
   };
-  await db.batch(
-    buildMonitorUpsertStatements(
-      {
-        id: parsed.id,
-        name: parsed.name,
-        probe_from: "hub",
-        probe_json: JSON.stringify(probe),
-        public_url: parsed.public_url,
-        interval_secs: parsed.interval_secs,
-        enabled: parsed.enabled ? 1 : 0,
-        is_public: parsed.is_public ? 1 : 0,
-        public_managed: 0,
-      },
-      unixNow(),
-      null,
-      parsed.group,
-    ),
+  const probeJson = JSON.stringify(probe);
+  const statements = buildMonitorUpsertStatements(
+    {
+      id: parsed.id,
+      name: parsed.name,
+      probe_from: "hub",
+      probe_json: probeJson,
+      public_url: parsed.public_url,
+      interval_secs: parsed.interval_secs,
+      enabled: parsed.enabled ? 1 : 0,
+      is_public: parsed.is_public ? 1 : 0,
+      public_managed: 0,
+    },
+    unixNow(),
+    null,
+    parsed.group,
   );
+  if (existing && existing.probe_json !== probeJson) {
+    const stateRow = await db.first<{ states_json: string }>(
+      HUB_MONITOR_STATES_SQL,
+    );
+    const hubStates = parseMonitorStateMap(stateRow?.states_json);
+    if (hubStates[parsed.id]) {
+      hubStates[parsed.id] = { ...hubStates[parsed.id], c: null };
+      statements.push(buildHubMonitorStatesUpsertStatement(hubStates));
+    }
+  }
+  await db.batch(statements);
 
   return parsed.id;
 }

@@ -371,7 +371,8 @@ const toAlertPayload = (
 
 export async function buildAlertStatements(
   publicBaseUrl: string,
-  channels: ResolvedNotificationConfig,
+  channels:
+    ResolvedNotificationConfig | (() => Promise<ResolvedNotificationConfig>),
   observations: readonly AlertObservation[],
   existingStates: readonly AlertStateRow[],
   globalMutedUntil: number,
@@ -514,6 +515,8 @@ export async function buildAlertStatements(
   }
 
   if (notifications.length > 0) {
+    const resolvedChannels =
+      typeof channels === "function" ? await channels() : channels;
     const batches = (["firing", "resolved"] as const)
       .map((kind) => notifications.filter((n) => n.payload.kind === kind))
       .filter((group) => group.length > 0);
@@ -524,7 +527,7 @@ export async function buildAlertStatements(
           ...AlertPayload[],
         ];
 
-        return dispatchNotificationBatch(channels, payloads);
+        return dispatchNotificationBatch(resolvedChannels, payloads);
       }),
     );
     for (const [idx, group] of batches.entries()) {
