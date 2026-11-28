@@ -127,9 +127,11 @@ export function parseMonitorRuntimeSamples(
     return [];
   }
 
-  return runtime.p
-    .map(([ts, ok, latency_ms]) => ({ ts, ok: ok === 1, latency_ms }))
-    .sort((a, b) => a.ts - b.ts);
+  return runtime.p.map(([ts, ok, latency_ms]) => ({
+    ts,
+    ok: ok === 1,
+    latency_ms,
+  }));
 }
 
 const ROLLUP_SPECS = [
@@ -158,17 +160,7 @@ function appendCompactRollups(
   ok: boolean,
   latencyMs: number | null,
 ): CompactRollups {
-  const rollup: CompactRollups = {
-    ...(prev?.m30
-      ? { m30: prev.m30.map((b) => [...b] as CompactRollupBucket) }
-      : {}),
-    ...(prev?.h6
-      ? { h6: prev.h6.map((b) => [...b] as CompactRollupBucket) }
-      : {}),
-    ...(prev?.d1
-      ? { d1: prev.d1.map((b) => [...b] as CompactRollupBucket) }
-      : {}),
-  };
+  const rollup: CompactRollups = prev ? { ...prev } : {};
   for (const { key, step, limit } of ROLLUP_SPECS) {
     const bucketTs = Math.floor(ts / step) * step;
     const minTs = bucketTs - (limit - 1) * step;
@@ -196,14 +188,12 @@ function appendCompactRollups(
 const toRollupBuckets = (
   list: readonly CompactRollupBucket[] | undefined,
 ): MonitorRollupBucket[] =>
-  (list ?? [])
-    .map(([ts, ok, total, msSum, msCnt]) => ({
-      ts,
-      ok,
-      total,
-      avg_ms: msCnt > 0 ? Math.round(msSum / msCnt) : null,
-    }))
-    .sort((a, b) => a.ts - b.ts);
+  (list ?? []).map(([ts, ok, total, msSum, msCnt]) => ({
+    ts,
+    ok,
+    total,
+    avg_ms: msCnt > 0 ? Math.round(msSum / msCnt) : null,
+  }));
 
 export function parseMonitorRuntimeRollups(
   runtime: CompactMonitorRuntime | undefined,

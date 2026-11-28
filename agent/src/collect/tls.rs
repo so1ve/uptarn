@@ -11,7 +11,7 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 use super::x509;
-use crate::config::TlsCertConfig;
+use crate::config::{TlsCertConfig, TlsSource};
 use crate::protocol::{CheckSnapshot, HealthStatus};
 
 #[derive(Debug)]
@@ -75,27 +75,15 @@ fn cert_days_remaining(der: &[u8]) -> Result<f64> {
 }
 
 async fn read_tls_days(cfg: &TlsCertConfig) -> Result<f64> {
-    if let Some(file_path) = &cfg.path {
-        let first_cert = CertificateDer::from_pem_file(file_path)
-            .with_context(|| format!("failed to read PEM certificate {file_path}"))?;
+    let (connect_addr, sni_host) = match &cfg.source {
+        TlsSource::File(file_path) => {
+            let first_cert = CertificateDer::from_pem_file(file_path)
+                .with_context(|| format!("failed to read PEM certificate {file_path}"))?;
 
-        return cert_days_remaining(first_cert.as_ref());
-    }
-
-    let connect_addr = cfg
-        .connect
-        .as_deref()
-        .context("tls check requires either path or connect")?;
-    let sni_host = cfg
-        .server_name
-        .as_deref()
-        .or_else(|| {
-            connect_addr
-                .strip_prefix('[')
-                .and_then(|rest| rest.split(']').next())
-                .or_else(|| connect_addr.rsplit_once(':').map(|(host, _)| host))
-        })
-        .context("missing server_name for TLS check")?;
+            return cert_days_remaining(first_cert.as_ref());
+        }
+        TlsSource::Connect { addr, server_name } => (addr.as_str(), server_name.as_str()),
+    };
 
     let server_name = ServerName::try_from(sni_host.to_string())
         .map_err(|_| anyhow!("invalid TLS server_name '{sni_host}'"))?;
@@ -172,9 +160,10 @@ mod tests {
             key: "tls_site".to_string(),
             label: "example.com TLS".to_string(),
             group: Some("tls".to_string()),
-            connect: Some("example.com:443".to_string()),
-            server_name: None,
-            path: None,
+            source: TlsSource::Connect {
+                addr: "example.com:443".to_string(),
+                server_name: "example.com".to_string(),
+            },
             timeout_ms: 5000,
             warn_days: 14,
             fail_days: 7,

@@ -15,6 +15,7 @@ import type {
   SeriesPoint,
 } from "../shared/index.ts";
 import {
+  computeNetRates,
   formatSeriesWithLoss,
   formatUsage,
   memPercent,
@@ -58,15 +59,9 @@ const RECENT_WINDOW_SECS = 3600;
 export type SampleValueMap = Record<string, number | [number, number]>;
 export type RecentSampleEntry = [ts: number, values: SampleValueMap];
 
-export function parseRecentSamples(
+export const parseRecentSamples = (
   raw: string | null | undefined,
-): RecentSampleEntry[] {
-  if (!raw) {
-    return [];
-  }
-
-  return (JSON.parse(raw) as RecentSampleEntry[]).sort((a, b) => a[0] - b[0]);
-}
+): RecentSampleEntry[] => (raw ? (JSON.parse(raw) as RecentSampleEntry[]) : []);
 
 function compactSamplesToBuckets(
   entries: readonly RecentSampleEntry[],
@@ -736,23 +731,20 @@ function computeNetworkMetrics(
     };
   }
 
-  let rxBps: number | null = node?.rx_bps ?? null;
-  let txBps: number | null = node?.tx_bps ?? null;
-  if (node) {
-    const { prev_rx_bytes, prev_tx_bytes, prev_net_at } = node;
-    if (
-      prev_rx_bytes !== null &&
-      prev_tx_bytes !== null &&
-      prev_net_at !== null &&
-      now > prev_net_at &&
-      rxBytes >= prev_rx_bytes &&
-      txBytes >= prev_tx_bytes
-    ) {
-      const dt = now - prev_net_at;
-      rxBps = (rxBytes - prev_rx_bytes) / dt;
-      txBps = (txBytes - prev_tx_bytes) / dt;
-    }
-  }
+  const { rxBps, txBps } = computeNetRates(
+    node
+      ? {
+          rxBytes: node.prev_rx_bytes,
+          txBytes: node.prev_tx_bytes,
+          at: node.prev_net_at,
+          rxBps: node.rx_bps,
+          txBps: node.tx_bps,
+        }
+      : null,
+    rxBytes,
+    txBytes,
+    now,
+  );
 
   if (!samePeriod) {
     return { rxBps, txBps, monthRx: 0, monthTx: 0, periodStart };

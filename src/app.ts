@@ -58,6 +58,7 @@ import {
   extractBearer,
   httpError,
   readJson,
+  readOptionalJson,
   readOptionalText,
 } from "./http.ts";
 import type { NotificationChannelName, TargetType } from "./shared/index.ts";
@@ -512,17 +513,10 @@ export function createApp(
   );
 
   app.post("/api/v1/admin/notifications/test", async (c) => {
-    const raw = await readOptionalText(c, 4096);
-    let channel: NotificationChannelName | undefined;
-    if (raw) {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        throw httpError(400, "Invalid JSON body");
-      }
-      channel = parseTestNotificationInput(parsed).channel;
-    }
+    const parsed = await readOptionalJson(c, 4096);
+    const channel: NotificationChannelName | undefined = parsed
+      ? parseTestNotificationInput(parsed).channel
+      : undefined;
     const settings = parseRuntimeSettings(
       await db.all<SettingRow>(SELECT_SETTINGS_SQL),
       config,

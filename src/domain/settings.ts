@@ -77,105 +77,47 @@ interface StoredWebhookOverride {
   headers?: Record<string, string>;
 }
 
-function parseStoredLinks(raw: string | undefined): SiteLink[] {
-  if (!raw) {
-    return [];
-  }
-  try {
-    const parsed = JSON.parse(raw) as unknown;
+const parseStoredJson = <T>(raw: string | undefined, fallback: T): T =>
+  raw ? (JSON.parse(raw) as T) : fallback;
 
-    return Array.isArray(parsed)
-      ? parsed.filter(
-          (item): item is SiteLink =>
-            typeof item === "object" &&
-            item !== null &&
-            typeof (item as SiteLink).label === "string" &&
-            typeof (item as SiteLink).url === "string",
-        )
-      : [];
-  } catch {
-    return [];
-  }
-}
+const parseStoredInt = (raw: string | undefined, fallback: number): number =>
+  raw === undefined ? fallback : Number.parseInt(raw, 10);
 
-function parseStoredObject<T extends object>(raw: string | undefined): T {
-  if (!raw) {
-    return {} as T;
+function resolveSecret(
+  dbValue: string | undefined,
+  envValue: string | null | undefined,
+): { value: string | null; source: SecretSource } {
+  if (dbValue) {
+    return { value: dbValue, source: "db" };
   }
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-
-    return typeof parsed === "object" &&
-      parsed !== null &&
-      !Array.isArray(parsed)
-      ? (parsed as T)
-      : ({} as T);
-  } catch {
-    return {} as T;
-  }
-}
-
-function parseBoundedInt(
-  raw: string | undefined,
-  fallback: number,
-  min: number,
-  max: number,
-): number {
-  if (!raw) {
-    return fallback;
-  }
-  const parsed = Number.parseInt(raw, 10);
-
-  return Number.isFinite(parsed) && parsed >= min && parsed <= max
-    ? parsed
-    : fallback;
-}
-
-function sanitizeHeaders(raw: unknown): Record<string, string> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return {};
-  }
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    const name = k.trim();
-    if (name && typeof v === "string") {
-      out[name] = v;
-    }
+  if (envValue) {
+    return { value: envValue, source: "env" };
   }
 
-  return out;
+  return { value: null, source: null };
 }
 
 function resolveTelegram(
   stored: StoredTelegramOverride,
   envConfig: TelegramConfig | null,
 ) {
-  const enabled =
-    typeof stored.enabled === "boolean" ? stored.enabled : envConfig !== null;
+  const enabled = stored.enabled ?? envConfig !== null;
   const chatId = Object.hasOwn(stored, "chat_id")
-    ? typeof stored.chat_id === "string" && stored.chat_id.trim()
-      ? stored.chat_id.trim()
-      : null
+    ? (stored.chat_id ?? null)
     : (envConfig?.chatId ?? null);
-  const dbToken =
-    typeof stored.bot_token === "string" && stored.bot_token.trim()
-      ? stored.bot_token.trim()
-      : null;
-  const botToken = dbToken ?? envConfig?.botToken ?? null;
-  const botTokenSource: SecretSource = dbToken
-    ? "db"
-    : envConfig?.botToken
-      ? "env"
-      : null;
-  const configured = Boolean(chatId && botToken);
+  const token = resolveSecret(stored.bot_token, envConfig?.botToken);
+  const configured = Boolean(chatId && token.value);
 
   return {
-    effective: enabled && chatId && botToken ? { botToken, chatId } : null,
+    effective:
+      enabled && chatId && token.value
+        ? { botToken: token.value, chatId }
+        : null,
     summary: {
       enabled,
       configured,
       chat_id: chatId,
-      bot_token_source: botTokenSource,
+      bot_token_source: token.source,
     },
   };
 }
@@ -184,41 +126,27 @@ function resolveMatrix(
   stored: StoredMatrixOverride,
   envConfig: MatrixConfig | null,
 ) {
-  const enabled =
-    typeof stored.enabled === "boolean" ? stored.enabled : envConfig !== null;
+  const enabled = stored.enabled ?? envConfig !== null;
   const homeserver = Object.hasOwn(stored, "homeserver")
-    ? typeof stored.homeserver === "string" && stored.homeserver.trim()
-      ? stored.homeserver.trim().replace(/\/+$/, "")
-      : null
+    ? (stored.homeserver ?? null)
     : (envConfig?.homeserver ?? null);
   const roomId = Object.hasOwn(stored, "room_id")
-    ? typeof stored.room_id === "string" && stored.room_id.trim()
-      ? stored.room_id.trim()
-      : null
+    ? (stored.room_id ?? null)
     : (envConfig?.roomId ?? null);
-  const dbToken =
-    typeof stored.access_token === "string" && stored.access_token.trim()
-      ? stored.access_token.trim()
-      : null;
-  const accessToken = dbToken ?? envConfig?.accessToken ?? null;
-  const accessTokenSource: SecretSource = dbToken
-    ? "db"
-    : envConfig?.accessToken
-      ? "env"
-      : null;
-  const configured = Boolean(homeserver && roomId && accessToken);
+  const token = resolveSecret(stored.access_token, envConfig?.accessToken);
+  const configured = Boolean(homeserver && roomId && token.value);
 
   return {
     effective:
-      enabled && homeserver && roomId && accessToken
-        ? { homeserver, roomId, accessToken }
+      enabled && homeserver && roomId && token.value
+        ? { homeserver, roomId, accessToken: token.value }
         : null,
     summary: {
       enabled,
       configured,
       homeserver,
       room_id: roomId,
-      access_token_source: accessTokenSource,
+      access_token_source: token.source,
     },
   };
 }
@@ -227,36 +155,23 @@ function resolveWebhook(
   stored: StoredWebhookOverride,
   envConfig: WebhookConfig | null,
 ) {
-  const enabled =
-    typeof stored.enabled === "boolean" ? stored.enabled : envConfig !== null;
+  const enabled = stored.enabled ?? envConfig !== null;
   const url = Object.hasOwn(stored, "url")
-    ? typeof stored.url === "string" && stored.url.trim()
-      ? stored.url.trim()
-      : null
+    ? (stored.url ?? null)
     : (envConfig?.url ?? null);
   const headers = Object.hasOwn(stored, "headers")
-    ? sanitizeHeaders(stored.headers)
+    ? { ...(stored.headers ?? {}) }
     : { ...(envConfig?.headers ?? {}) };
-  const dbSecret =
-    typeof stored.secret === "string" && stored.secret.trim()
-      ? stored.secret.trim()
-      : null;
-  const secret = dbSecret ?? envConfig?.secret ?? null;
-  const secretSource: SecretSource = dbSecret
-    ? "db"
-    : envConfig?.secret
-      ? "env"
-      : null;
-  const configured = Boolean(url);
+  const secret = resolveSecret(stored.secret, envConfig?.secret);
 
   return {
-    effective: enabled && url ? { url, secret, headers } : null,
+    effective: enabled && url ? { url, secret: secret.value, headers } : null,
     summary: {
       enabled,
-      configured,
+      configured: Boolean(url),
       url,
       headers,
-      secret_source: secretSource,
+      secret_source: secret.source,
     },
   };
 }
@@ -267,15 +182,18 @@ function parseRuntimeSettingsFromMap(
 ): RuntimeSettings {
   const autoRaw = map.get("auto_register");
   const telegram = resolveTelegram(
-    parseStoredObject<StoredTelegramOverride>(map.get("notification_telegram")),
+    parseStoredJson<StoredTelegramOverride>(
+      map.get("notification_telegram"),
+      {},
+    ),
     config.telegram,
   );
   const matrix = resolveMatrix(
-    parseStoredObject<StoredMatrixOverride>(map.get("notification_matrix")),
+    parseStoredJson<StoredMatrixOverride>(map.get("notification_matrix"), {}),
     config.matrix,
   );
   const webhook = resolveWebhook(
-    parseStoredObject<StoredWebhookOverride>(map.get("notification_webhook")),
+    parseStoredJson<StoredWebhookOverride>(map.get("notification_webhook"), {}),
     config.webhook,
   );
 
@@ -286,18 +204,14 @@ function parseRuntimeSettingsFromMap(
       map.get("enrollment_token") || config.enrollmentToken || null,
     globalMutedUntil: Number.parseInt(map.get("global_muted_until") ?? "0", 10),
     siteTitle: map.get("site_title")?.trim() || null,
-    siteLinks: parseStoredLinks(map.get("site_links")),
-    failureThreshold: parseBoundedInt(
+    siteLinks: parseStoredJson<SiteLink[]>(map.get("site_links"), []),
+    failureThreshold: parseStoredInt(
       map.get("failure_threshold"),
       config.failureThreshold,
-      1,
-      10,
     ),
-    retentionDays: parseBoundedInt(
+    retentionDays: parseStoredInt(
       map.get("retention_days"),
       config.retentionDays,
-      1,
-      365,
     ),
     notifications: {
       telegram: telegram.effective,
@@ -420,8 +334,9 @@ export async function updateRuntimeSettings(
 
   if (patch.notifications?.telegram) {
     const p = patch.notifications.telegram;
-    const stored = parseStoredObject<StoredTelegramOverride>(
+    const stored = parseStoredJson<StoredTelegramOverride>(
       map.get("notification_telegram"),
+      {},
     );
     if (p.enabled !== undefined) {
       stored.enabled = p.enabled;
@@ -448,8 +363,9 @@ export async function updateRuntimeSettings(
 
   if (patch.notifications?.matrix) {
     const p = patch.notifications.matrix;
-    const stored = parseStoredObject<StoredMatrixOverride>(
+    const stored = parseStoredJson<StoredMatrixOverride>(
       map.get("notification_matrix"),
+      {},
     );
     if (p.enabled !== undefined) {
       stored.enabled = p.enabled;
@@ -479,8 +395,9 @@ export async function updateRuntimeSettings(
 
   if (patch.notifications?.webhook) {
     const p = patch.notifications.webhook;
-    const stored = parseStoredObject<StoredWebhookOverride>(
+    const stored = parseStoredJson<StoredWebhookOverride>(
       map.get("notification_webhook"),
+      {},
     );
     if (p.enabled !== undefined) {
       stored.enabled = p.enabled;

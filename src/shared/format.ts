@@ -290,3 +290,36 @@ export function summarizeDisk(
     is_sum: true,
   };
 }
+
+export function computeNetRates(
+  prev: {
+    rxBytes: number | null;
+    txBytes: number | null;
+    at: number | null;
+    rxBps: number | null;
+    txBps: number | null;
+  } | null,
+  rxBytes: number,
+  txBytes: number,
+  now: number,
+): { rxBps: number | null; txBps: number | null } {
+  if (!prev) {
+    return { rxBps: null, txBps: null };
+  }
+  if (
+    prev.rxBytes === null ||
+    prev.txBytes === null ||
+    prev.at === null ||
+    now <= prev.at ||
+    rxBytes < prev.rxBytes ||
+    txBytes < prev.txBytes
+  ) {
+    return { rxBps: prev.rxBps, txBps: prev.txBps };
+  }
+  const dt = now - prev.at;
+
+  return {
+    rxBps: (rxBytes - prev.rxBytes) / dt,
+    txBps: (txBytes - prev.txBytes) / dt,
+  };
+}

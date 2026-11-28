@@ -145,7 +145,8 @@ pub struct ExecCollectorConfig {
     pub key: String,
     pub label: String,
     pub group: Option<String>,
-    pub command: Vec<String>,
+    pub program: String,
+    pub args: Vec<String>,
     pub format: ExecOutputFormat,
     pub warn_exit_code: Option<i32>,
     pub timeout_ms: u64,
@@ -166,13 +167,17 @@ pub struct TcpProbeConfig {
 }
 
 #[derive(Debug, Clone)]
+pub enum TlsSource {
+    File(String),
+    Connect { addr: String, server_name: String },
+}
+
+#[derive(Debug, Clone)]
 pub struct TlsCertConfig {
     pub key: String,
     pub label: String,
     pub group: Option<String>,
-    pub path: Option<String>,
-    pub connect: Option<String>,
-    pub server_name: Option<String>,
+    pub source: TlsSource,
     pub warn_days: i64,
     pub fail_days: i64,
     pub timeout_ms: u64,
@@ -215,7 +220,44 @@ pub struct RawCollectorConfig {
     pub fail_loss_pct: Option<f64>,
 }
 
+fn split_command(command: Vec<String>) -> Option<(String, Vec<String>)> {
+    let mut iter = command.into_iter();
+    let program = iter.next()?;
+    non_empty(&program)?;
+
+    Some((program, iter.collect()))
+}
+
+fn default_sni_host(connect_addr: &str) -> Option<&str> {
+    connect_addr
+        .strip_prefix('[')
+        .and_then(|rest| rest.split(']').next())
+        .or_else(|| connect_addr.rsplit_once(':').map(|(host, _)| host))
+        .and_then(non_empty)
+}
+
 impl RawCollectorConfig {
+    const fn has_exec_fields(&self) -> bool {
+        !self.command.is_empty() || self.format.is_some() || self.warn_exit_code.is_some()
+    }
+
+    const fn has_tls_fields(&self) -> bool {
+        self.path.is_some()
+            || self.connect.is_some()
+            || self.server_name.is_some()
+            || self.warn_days.is_some()
+            || self.fail_days.is_some()
+    }
+
+    const fn has_tcp_fields(&self) -> bool {
+        self.target.is_some()
+            || self.count.is_some()
+            || self.warn_ms.is_some()
+            || self.fail_ms.is_some()
+            || self.warn_loss_pct.is_some()
+            || self.fail_loss_pct.is_some()
+    }
+
     pub fn into_collector(
         self,
         key: String,
@@ -225,85 +267,69 @@ impl RawCollectorConfig {
     ) -> std::result::Result<CollectorConfig, String> {
         match self.kind {
             CollectorKind::Exec => {
-                if self.command.is_empty()
-                    || self.command.first().and_then(|s| non_empty(s)).is_none()
-                {
-                    return Err("exec collector requires non-empty command".to_string());
-                }
-                if self.target.is_some()
-                    || self.path.is_some()
-                    || self.connect.is_some()
-                    || self.server_name.is_some()
-                    || self.count.is_some()
-                    || self.warn_days.is_some()
-                    || self.fail_days.is_some()
-                    || self.warn_ms.is_some()
-                    || self.fail_ms.is_some()
-                    || self.warn_loss_pct.is_some()
-                    || self.fail_loss_pct.is_some()
-                {
+                if self.has_tls_fields() || self.has_tcp_fields() {
                     return Err("exec collector cannot set tls or tcp fields".to_string());
                 }
+                let Some((program, args)) = split_command(self.command) else {
+                    return Err("exec collector requires non-empty command".to_string());
+                };
 
                 Ok(CollectorConfig::Exec(ExecCollectorConfig {
                     key,
                     label,
                     group,
-                    command: self.command,
+                    program,
+                    args,
                     format: self.format.unwrap_or(defaults.format),
                     warn_exit_code: self.warn_exit_code.or(defaults.warn_exit_code),
                     timeout_ms: self.timeout_ms.unwrap_or(defaults.timeout_ms),
                 }))
             }
             CollectorKind::Tls => {
-                if self.path.as_deref().and_then(non_empty).is_none()
-                    && self.connect.as_deref().and_then(non_empty).is_none()
-                {
-                    return Err("tls collector requires either path or connect".to_string());
-                }
-                if !self.command.is_empty()
-                    || self.format.is_some()
-                    || self.warn_exit_code.is_some()
-                    || self.target.is_some()
-                    || self.count.is_some()
-                    || self.warn_ms.is_some()
-                    || self.fail_ms.is_some()
-                    || self.warn_loss_pct.is_some()
-                    || self.fail_loss_pct.is_some()
-                {
+                if self.has_exec_fields() || self.has_tcp_fields() {
                     return Err("tls collector cannot set exec or tcp fields".to_string());
                 }
+                let source = if let Some(path) = self.path.as_deref().and_then(non_empty) {
+                    TlsSource::File(path.to_string())
+                } else if let Some(addr) = self.connect.as_deref().and_then(non_empty) {
+                    let server_name = self
+                        .server_name
+                        .as_deref()
+                        .and_then(non_empty)
+                        .or_else(|| default_sni_host(addr))
+                        .ok_or_else(|| "missing server_name for TLS check".to_string())?
+                        .to_string();
+
+                    TlsSource::Connect {
+                        addr: addr.to_string(),
+                        server_name,
+                    }
+                } else {
+                    return Err("tls collector requires either path or connect".to_string());
+                };
 
                 Ok(CollectorConfig::Tls(TlsCertConfig {
                     key,
                     label,
                     group,
-                    path: self.path.and_then(|s| non_empty(&s).map(str::to_string)),
-                    connect: self.connect.and_then(|s| non_empty(&s).map(str::to_string)),
-                    server_name: self
-                        .server_name
-                        .and_then(|s| non_empty(&s).map(str::to_string)),
+                    source,
                     warn_days: self.warn_days.unwrap_or(14),
                     fail_days: self.fail_days.unwrap_or(5),
                     timeout_ms: self.timeout_ms.unwrap_or(PROBE_TIMEOUT_MS),
                 }))
             }
             CollectorKind::Tcp => {
-                let Some(target) = self.target.and_then(|s| non_empty(&s).map(str::to_string))
+                if self.has_exec_fields() || self.has_tls_fields() {
+                    return Err("tcp collector cannot set exec or tls fields".to_string());
+                }
+                let Some(target) = self
+                    .target
+                    .as_deref()
+                    .and_then(non_empty)
+                    .map(str::to_string)
                 else {
                     return Err("tcp collector requires target".to_string());
                 };
-                if !self.command.is_empty()
-                    || self.format.is_some()
-                    || self.warn_exit_code.is_some()
-                    || self.path.is_some()
-                    || self.connect.is_some()
-                    || self.server_name.is_some()
-                    || self.warn_days.is_some()
-                    || self.fail_days.is_some()
-                {
-                    return Err("tcp collector cannot set exec or tls fields".to_string());
-                }
 
                 Ok(CollectorConfig::Tcp(TcpProbeConfig {
                     key,
@@ -408,50 +434,207 @@ impl CollectorDirConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum MonitorTarget {
+    HubHttp {
+        url: String,
+        method: Option<String>,
+        expected_status_min: Option<u16>,
+        expected_status_max: Option<u16>,
+        expected_body: Option<String>,
+        timeout_ms: Option<u64>,
+    },
+    AgentHttp {
+        url: String,
+        method: String,
+        expected_status_min: u16,
+        expected_status_max: u16,
+        expected_body: Option<String>,
+        timeout_ms: u64,
+    },
+    AgentTcp {
+        target: String,
+        timeout_ms: u64,
+    },
+    AgentExec {
+        program: String,
+        args: Vec<String>,
+        target: Option<String>,
+        timeout_ms: u64,
+    },
+}
+
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawMonitorConfig")]
 pub struct MonitorConfig {
-    #[serde(default)]
     pub key: String,
-    #[serde(default)]
     pub name: String,
-    #[serde(rename = "type", default)]
-    pub probe_type: MonitorProbeType,
-    #[serde(rename = "from")]
-    pub probe_from: Option<MonitorProbeFrom>,
-    pub url: Option<String>,
-    pub target: Option<String>,
-    #[serde(default)]
-    pub command: Vec<String>,
     pub public_url: Option<String>,
-    pub method: Option<String>,
-    pub expected_status_min: Option<u16>,
-    pub expected_status_max: Option<u16>,
-    pub expected_body: Option<String>,
-    pub timeout_ms: Option<u64>,
     pub interval_secs: Option<u64>,
     pub grace_secs: Option<u64>,
     pub enabled: Option<bool>,
     pub is_public: Option<bool>,
+    pub target: MonitorTarget,
 }
 
-impl MonitorConfig {
-    pub const fn resolved_from(&self) -> MonitorProbeFrom {
-        match self.probe_from {
-            Some(from) => from,
-            None => match self.probe_type {
-                MonitorProbeType::Http => MonitorProbeFrom::Hub,
-                MonitorProbeType::Tcp | MonitorProbeType::Exec => MonitorProbeFrom::Agent,
-            },
-        }
-    }
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMonitorConfig {
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    name: String,
+    #[serde(rename = "type", default)]
+    probe_type: MonitorProbeType,
+    #[serde(rename = "from")]
+    probe_from: Option<MonitorProbeFrom>,
+    url: Option<String>,
+    target: Option<String>,
+    #[serde(default)]
+    command: Vec<String>,
+    public_url: Option<String>,
+    method: Option<String>,
+    expected_status_min: Option<u16>,
+    expected_status_max: Option<u16>,
+    expected_body: Option<String>,
+    timeout_ms: Option<u64>,
+    interval_secs: Option<u64>,
+    grace_secs: Option<u64>,
+    enabled: Option<bool>,
+    is_public: Option<bool>,
+}
 
-    pub const fn default_timeout_ms(&self) -> u64 {
-        match self.probe_type {
-            MonitorProbeType::Http => 8000,
-            MonitorProbeType::Tcp => 3000,
-            MonitorProbeType::Exec => 5000,
+impl TryFrom<RawMonitorConfig> for MonitorConfig {
+    type Error = String;
+
+    fn try_from(raw: RawMonitorConfig) -> std::result::Result<Self, Self::Error> {
+        let Some(key) = non_empty(&raw.key).map(str::to_string) else {
+            return Err("monitors[] requires key and name".to_string());
+        };
+        let Some(name) = non_empty(&raw.name).map(str::to_string) else {
+            return Err("monitors[] requires key and name".to_string());
+        };
+        let from = raw.probe_from.unwrap_or(match raw.probe_type {
+            MonitorProbeType::Http => MonitorProbeFrom::Hub,
+            MonitorProbeType::Tcp | MonitorProbeType::Exec => MonitorProbeFrom::Agent,
+        });
+        if from == MonitorProbeFrom::Hub && raw.probe_type != MonitorProbeType::Http {
+            return Err(format!(
+                "monitors[{key}]: hub-probed monitors only support type = \"http\""
+            ));
         }
+
+        let target = match raw.probe_type {
+            MonitorProbeType::Http => {
+                let Some(url) = raw.url.as_deref().and_then(non_empty) else {
+                    return Err(format!("monitors[{key}]: http monitor requires url"));
+                };
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    return Err(format!(
+                        "monitors[{key}]: url must start with http:// or https://"
+                    ));
+                }
+                if !raw.command.is_empty() || raw.target.is_some() {
+                    return Err(format!(
+                        "monitors[{key}]: http monitor cannot set target or command"
+                    ));
+                }
+                let method = match raw.method.as_deref().and_then(non_empty) {
+                    Some(m) => {
+                        let upper = m.to_ascii_uppercase();
+                        if !matches!(upper.as_str(), "GET" | "HEAD" | "POST") {
+                            return Err(format!(
+                                "monitors[{key}]: method must be GET, HEAD, or POST"
+                            ));
+                        }
+                        Some(upper)
+                    }
+                    None => None,
+                };
+                let expected_body = raw
+                    .expected_body
+                    .as_deref()
+                    .and_then(non_empty)
+                    .map(str::to_string);
+
+                if from == MonitorProbeFrom::Hub {
+                    MonitorTarget::HubHttp {
+                        url: url.to_string(),
+                        method,
+                        expected_status_min: raw.expected_status_min,
+                        expected_status_max: raw.expected_status_max,
+                        expected_body,
+                        timeout_ms: raw.timeout_ms,
+                    }
+                } else {
+                    let min_status = raw.expected_status_min.unwrap_or(200);
+                    let max_status = raw
+                        .expected_status_max
+                        .unwrap_or_else(|| min_status.max(299));
+
+                    MonitorTarget::AgentHttp {
+                        url: url.to_string(),
+                        method: method.unwrap_or_else(|| "GET".to_string()),
+                        expected_status_min: min_status,
+                        expected_status_max: max_status,
+                        expected_body,
+                        timeout_ms: raw.timeout_ms.unwrap_or(8000),
+                    }
+                }
+            }
+            MonitorProbeType::Tcp => {
+                if raw.url.is_some() || !raw.command.is_empty() {
+                    return Err(format!(
+                        "monitors[{key}]: tcp monitor cannot set url or command"
+                    ));
+                }
+                let Some(target) = raw
+                    .target
+                    .as_deref()
+                    .and_then(non_empty)
+                    .map(str::to_string)
+                else {
+                    return Err(format!("monitors[{key}]: tcp monitor requires target"));
+                };
+
+                MonitorTarget::AgentTcp {
+                    target,
+                    timeout_ms: raw.timeout_ms.unwrap_or(3000),
+                }
+            }
+            MonitorProbeType::Exec => {
+                if raw.url.is_some() {
+                    return Err(format!("monitors[{key}]: exec monitor cannot set url"));
+                }
+                let Some((program, args)) = split_command(raw.command) else {
+                    return Err(format!(
+                        "monitors[{key}]: exec monitor requires non-empty command"
+                    ));
+                };
+
+                MonitorTarget::AgentExec {
+                    program,
+                    args,
+                    target: raw
+                        .target
+                        .as_deref()
+                        .and_then(non_empty)
+                        .map(str::to_string),
+                    timeout_ms: raw.timeout_ms.unwrap_or(EXEC_TIMEOUT_MS),
+                }
+            }
+        };
+
+        Ok(Self {
+            key,
+            name,
+            public_url: raw.public_url,
+            interval_secs: raw.interval_secs,
+            grace_secs: raw.grace_secs,
+            enabled: raw.enabled,
+            is_public: raw.is_public,
+            target,
+        })
     }
 }
 
@@ -534,71 +717,6 @@ impl AgentConfig {
         )?;
         for m in &cfg.mounts {
             ensure!(!m.path.trim().is_empty(), "mounts[].path cannot be empty");
-        }
-        for m in cfg.monitors.iter().flatten() {
-            ensure!(
-                !m.key.trim().is_empty() && !m.name.trim().is_empty(),
-                "monitors[] requires key and name"
-            );
-            let from = m.resolved_from();
-            if from == MonitorProbeFrom::Hub {
-                ensure!(
-                    m.probe_type == MonitorProbeType::Http,
-                    "monitors[{}]: hub-probed monitors only support type = \"http\"",
-                    m.key
-                );
-            }
-            match m.probe_type {
-                MonitorProbeType::Http => {
-                    let url = m.url.as_deref().and_then(non_empty).with_context(|| {
-                        format!("monitors[{}]: http monitor requires url", m.key)
-                    })?;
-                    ensure!(
-                        url.starts_with("http://") || url.starts_with("https://"),
-                        "monitors[{}]: url must start with http:// or https://",
-                        m.key
-                    );
-                    ensure!(
-                        m.command.is_empty() && m.target.is_none(),
-                        "monitors[{}]: http monitor cannot set target or command",
-                        m.key
-                    );
-                    if let Some(method) = m.method.as_deref().and_then(non_empty) {
-                        ensure!(
-                            matches!(
-                                method.to_ascii_uppercase().as_str(),
-                                "GET" | "HEAD" | "POST"
-                            ),
-                            "monitors[{}]: method must be GET, HEAD, or POST",
-                            m.key
-                        );
-                    }
-                }
-                MonitorProbeType::Tcp => {
-                    ensure!(
-                        m.target.as_deref().and_then(non_empty).is_some(),
-                        "monitors[{}]: tcp monitor requires target",
-                        m.key
-                    );
-                    ensure!(
-                        m.url.is_none() && m.command.is_empty(),
-                        "monitors[{}]: tcp monitor cannot set url or command",
-                        m.key
-                    );
-                }
-                MonitorProbeType::Exec => {
-                    ensure!(
-                        m.command.first().and_then(|s| non_empty(s)).is_some(),
-                        "monitors[{}]: exec monitor requires non-empty command",
-                        m.key
-                    );
-                    ensure!(
-                        m.url.is_none(),
-                        "monitors[{}]: exec monitor cannot set url",
-                        m.key
-                    );
-                }
-            }
         }
 
         cfg.node_id = non_empty(&cfg.node_id)

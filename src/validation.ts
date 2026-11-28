@@ -466,7 +466,7 @@ function parseNodeMonitorSpec(
       86_400,
     ),
     grace_secs: int(obj.grace_secs, `${prefix}.grace_secs`, 10, 604_800),
-    enabled: obj.enabled === undefined ? true : Boolean(obj.enabled),
+    enabled: bool(obj.enabled, `${prefix}.enabled`) ?? true,
     ...(isPublic === undefined ? {} : { is_public: isPublic }),
     result: parseMonitorResult(obj.result, `${prefix}.result`),
   };
@@ -508,7 +508,7 @@ export function parseMonitorInput(raw: MonitorInput | unknown) {
     expected_body: str(obj.expected_body, "expected_body", 256) ?? null,
     timeout_ms: int(obj.timeout_ms, "timeout_ms", 500, 30_000) ?? 8000,
     interval_secs: int(obj.interval_secs, "interval_secs", 30, 86_400) ?? 60,
-    enabled: obj.enabled === undefined ? true : Boolean(obj.enabled),
+    enabled: bool(obj.enabled, "enabled") ?? true,
     is_public: bool(obj.is_public, "is_public") ?? true,
   };
 }
@@ -651,6 +651,23 @@ export const normalizeSiteLinks = (
 
 const MAINTENANCE_TARGET_TYPES = ["node", "monitor"] as const;
 
+function parseTargetsList(raw: unknown): MaintenanceTarget[] {
+  const seen = new Set<string>();
+  const targets: MaintenanceTarget[] = [];
+  for (const item of list(raw, "targets", 100, (t, p) => ({
+    type: reqOneOf(t.type, `${p}.type`, MAINTENANCE_TARGET_TYPES),
+    id: slug(t.id, `${p}.id`),
+  }))) {
+    const key = `${item.type}:${item.id}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      targets.push(item);
+    }
+  }
+
+  return targets;
+}
+
 export function parseTimestampSecs(val: unknown, field: string): number {
   if (typeof val === "number") {
     return reqInt(val, field, 1);
@@ -679,18 +696,7 @@ export function parseMaintenanceInput(raw: MaintenanceInput | unknown) {
   if (endsAt < startsAt + 60) {
     bad("ends_at must be at least 60 seconds after starts_at");
   }
-  const seen = new Set<string>();
-  const targets: MaintenanceTarget[] = [];
-  for (const item of list(obj.targets, "targets", 100, (t, p) => ({
-    type: reqOneOf(t.type, `${p}.type`, MAINTENANCE_TARGET_TYPES),
-    id: slug(t.id, `${p}.id`),
-  }))) {
-    const key = `${item.type}:${item.id}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      targets.push(item);
-    }
-  }
+  const targets = parseTargetsList(obj.targets);
 
   return {
     id,
@@ -993,24 +999,24 @@ export function parseIncidentNoteInput(raw: IncidentNoteInput | unknown) {
   };
 }
 
-export function parseIncidentNotePatch(raw: IncidentNotePatch | unknown) {
-  const obj = asObj(raw, "incident note patch");
-  const status = parseOptionalReportStatus(obj.status);
-  const message =
+const parseTimelineEntryPatch = (obj: Record<string, unknown>) => ({
+  status: parseOptionalReportStatus(obj.status),
+  message:
     obj.message === undefined
       ? undefined
-      : reqStr(obj.message, "message", 1000);
-  const isPublic = bool(obj.is_public, "is_public");
-  const createdAt =
+      : reqStr(obj.message, "message", 1000),
+  created_at:
     obj.created_at === undefined
       ? undefined
-      : parseTimestampSecs(obj.created_at, "created_at");
+      : parseTimestampSecs(obj.created_at, "created_at"),
+});
+
+export function parseIncidentNotePatch(raw: IncidentNotePatch | unknown) {
+  const obj = asObj(raw, "incident note patch");
 
   return {
-    status,
-    message,
-    is_public: isPublic,
-    created_at: createdAt,
+    ...parseTimelineEntryPatch(obj),
+    is_public: bool(obj.is_public, "is_public"),
   };
 }
 
@@ -1033,18 +1039,7 @@ export function parseIncidentReportInput(raw: IncidentReportInput | unknown) {
     obj.created_at === undefined
       ? undefined
       : parseTimestampSecs(obj.created_at, "created_at");
-  const seen = new Set<string>();
-  const targets: MaintenanceTarget[] = [];
-  for (const item of list(obj.targets, "targets", 100, (tItem, prefix) => ({
-    type: reqOneOf(tItem.type, `${prefix}.type`, MAINTENANCE_TARGET_TYPES),
-    id: slug(tItem.id, `${prefix}.id`),
-  }))) {
-    const key = `${item.type}:${item.id}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      targets.push(item);
-    }
-  }
+  const targets = parseTargetsList(obj.targets);
 
   return {
     id,
@@ -1072,19 +1067,6 @@ export function parseIncidentReportUpdateInput(
   return { status, message, created_at: createdAt };
 }
 
-export function parseIncidentReportUpdatePatch(
+export const parseIncidentReportUpdatePatch = (
   raw: IncidentReportUpdatePatch | unknown,
-) {
-  const obj = asObj(raw, "incident report update patch");
-  const status = parseOptionalReportStatus(obj.status);
-  const message =
-    obj.message === undefined
-      ? undefined
-      : reqStr(obj.message, "message", 1000);
-  const createdAt =
-    obj.created_at === undefined
-      ? undefined
-      : parseTimestampSecs(obj.created_at, "created_at");
-
-  return { status, message, created_at: createdAt };
-}
+) => parseTimelineEntryPatch(asObj(raw, "incident report update patch"));

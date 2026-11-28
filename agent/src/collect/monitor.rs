@@ -6,9 +6,9 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use super::exec::run_command_output;
-use crate::config::{MonitorConfig, non_empty};
+use crate::config::{MonitorConfig, MonitorTarget};
 use crate::hub::build_http_client;
-use crate::protocol::{MonitorProbeFrom, MonitorProbeReport, MonitorProbeType, MonitorSpec};
+use crate::protocol::{MonitorProbeReport, MonitorProbeType, MonitorSpec};
 
 const MAX_BODY_BYTES: usize = 65_536;
 const MAX_ERROR_CHARS: usize = 240;
@@ -44,8 +44,12 @@ fn timeout_label(timeout_ms: u64) -> String {
     }
 }
 
-fn format_command_preview(command: &[String]) -> String {
-    let joined = command.join(" ");
+fn format_command_preview(program: &str, args: &[String]) -> String {
+    let mut joined = program.to_string();
+    for arg in args {
+        joined.push(' ');
+        joined.push_str(arg);
+    }
 
     truncate_chars(&joined, MAX_TARGET_CHARS)
 }
@@ -55,43 +59,25 @@ async fn read_bounded_text(
     max_bytes: usize,
 ) -> Result<String, reqwest::Error> {
     let mut buf = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        let remaining = max_bytes.saturating_sub(buf.len());
-        if remaining == 0 {
-            break;
-        }
-        let take = chunk.len().min(remaining);
+    while buf.len() < max_bytes
+        && let Some(chunk) = response.chunk().await?
+    {
+        let take = chunk.len().min(max_bytes - buf.len());
         buf.extend_from_slice(&chunk[..take]);
-        if buf.len() >= max_bytes {
-            break;
-        }
     }
 
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-async fn probe_http(cfg: &MonitorConfig) -> MonitorProbeReport {
-    let Some(url) = cfg.url.as_deref().and_then(non_empty) else {
-        return MonitorProbeReport {
-            ok: false,
-            latency_ms: None,
-            http_status: None,
-            error: Some("Missing HTTP URL".to_string()),
-        };
-    };
-    let method_str = cfg
-        .method
-        .as_deref()
-        .and_then(non_empty)
-        .unwrap_or("GET")
-        .to_ascii_uppercase();
-    let method = Method::from_bytes(method_str.as_bytes()).unwrap_or(Method::GET);
-    let timeout_ms = cfg.timeout_ms.unwrap_or_else(|| cfg.default_timeout_ms());
-    let min_status = cfg.expected_status_min.unwrap_or(200);
-    let max_status = cfg
-        .expected_status_max
-        .unwrap_or_else(|| min_status.max(299));
-
+async fn probe_http(
+    url: &str,
+    method: &str,
+    min_status: u16,
+    max_status: u16,
+    expected_body: Option<&str>,
+    timeout_ms: u64,
+) -> MonitorProbeReport {
+    let method = Method::from_bytes(method.as_bytes()).unwrap();
     let started = Instant::now();
     let response = match HTTP_PROBE_CLIENT
         .request(method, url)
@@ -128,20 +114,19 @@ async fn probe_http(cfg: &MonitorConfig) -> MonitorProbeReport {
         };
     }
 
-    if let Some(expected_body) = cfg.expected_body.as_deref().and_then(non_empty) {
+    if let Some(expected) = expected_body {
         match read_bounded_text(response, MAX_BODY_BYTES).await {
-            Ok(body) => {
-                if !body.contains(expected_body) {
-                    let preview = truncate_chars(expected_body, 48);
+            Ok(body) if !body.contains(expected) => {
+                let preview = truncate_chars(expected, 48);
 
-                    return MonitorProbeReport {
-                        ok: false,
-                        latency_ms,
-                        http_status: Some(status),
-                        error: Some(format!("Body missing \"{preview}\"")),
-                    };
-                }
+                return MonitorProbeReport {
+                    ok: false,
+                    latency_ms,
+                    http_status: Some(status),
+                    error: Some(format!("Body missing \"{preview}\"")),
+                };
             }
+            Ok(_) => {}
             Err(err) => {
                 let error = if err.is_timeout() {
                     format!("Timed out after {}", timeout_label(timeout_ms))
@@ -167,16 +152,7 @@ async fn probe_http(cfg: &MonitorConfig) -> MonitorProbeReport {
     }
 }
 
-async fn probe_tcp(cfg: &MonitorConfig) -> MonitorProbeReport {
-    let Some(target) = cfg.target.as_deref().and_then(non_empty) else {
-        return MonitorProbeReport {
-            ok: false,
-            latency_ms: None,
-            http_status: None,
-            error: Some("Missing TCP target".to_string()),
-        };
-    };
-    let timeout_ms = cfg.timeout_ms.unwrap_or_else(|| cfg.default_timeout_ms());
+async fn probe_tcp(target: &str, timeout_ms: u64) -> MonitorProbeReport {
     let started = Instant::now();
 
     match timeout(
@@ -206,17 +182,7 @@ async fn probe_tcp(cfg: &MonitorConfig) -> MonitorProbeReport {
     }
 }
 
-async fn probe_exec(cfg: &MonitorConfig) -> MonitorProbeReport {
-    let Some((program, args)) = cfg.command.split_first() else {
-        return MonitorProbeReport {
-            ok: false,
-            latency_ms: None,
-            http_status: None,
-            error: Some("Empty command".to_string()),
-        };
-    };
-    let timeout_ms = cfg.timeout_ms.unwrap_or_else(|| cfg.default_timeout_ms());
-
+async fn probe_exec(program: &str, args: &[String], timeout_ms: u64) -> MonitorProbeReport {
     let output = match run_command_output(program, args, timeout_ms).await {
         Ok(Ok(out)) => out,
         Ok(Err(err)) => {
@@ -272,49 +238,91 @@ pub async fn collect_monitor(
     node_interval_secs: u64,
     node_grace_secs: Option<u64>,
 ) -> MonitorSpec {
-    if cfg.resolved_from() == MonitorProbeFrom::Hub {
-        return MonitorSpec::Hub {
-            key: cfg.key.clone(),
-            name: cfg.name.clone(),
-            url: cfg.url.clone().unwrap_or_default(),
-            public_url: cfg.public_url.clone(),
-            method: cfg.method.clone(),
-            expected_status_min: cfg.expected_status_min,
-            expected_status_max: cfg.expected_status_max,
-            expected_body: cfg.expected_body.clone(),
-            timeout_ms: cfg.timeout_ms,
-            interval_secs: cfg.interval_secs,
-            enabled: cfg.enabled,
-            is_public: cfg.is_public,
-        };
-    }
-
     let enabled = cfg.enabled.unwrap_or(true);
-    let result = if enabled {
-        Some(match cfg.probe_type {
-            MonitorProbeType::Http => probe_http(cfg).await,
-            MonitorProbeType::Tcp => probe_tcp(cfg).await,
-            MonitorProbeType::Exec => probe_exec(cfg).await,
-        })
-    } else {
-        None
-    };
 
-    let target = match cfg.probe_type {
-        MonitorProbeType::Http => cfg.url.clone(),
-        MonitorProbeType::Tcp => cfg.target.clone(),
-        MonitorProbeType::Exec => cfg
-            .target
-            .as_deref()
-            .and_then(non_empty)
-            .map(str::to_string)
-            .or_else(|| Some(format_command_preview(&cfg.command))),
+    let (probe_type, target, result) = match &cfg.target {
+        MonitorTarget::HubHttp {
+            url,
+            method,
+            expected_status_min,
+            expected_status_max,
+            expected_body,
+            timeout_ms,
+        } => {
+            return MonitorSpec::Hub {
+                key: cfg.key.clone(),
+                name: cfg.name.clone(),
+                url: url.clone(),
+                public_url: cfg.public_url.clone(),
+                method: method.clone(),
+                expected_status_min: *expected_status_min,
+                expected_status_max: *expected_status_max,
+                expected_body: expected_body.clone(),
+                timeout_ms: *timeout_ms,
+                interval_secs: cfg.interval_secs,
+                enabled: cfg.enabled,
+                is_public: cfg.is_public,
+            };
+        }
+        MonitorTarget::AgentHttp {
+            url,
+            method,
+            expected_status_min,
+            expected_status_max,
+            expected_body,
+            timeout_ms,
+        } => (
+            MonitorProbeType::Http,
+            Some(url.clone()),
+            if enabled {
+                Some(
+                    probe_http(
+                        url,
+                        method,
+                        *expected_status_min,
+                        *expected_status_max,
+                        expected_body.as_deref(),
+                        *timeout_ms,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            },
+        ),
+        MonitorTarget::AgentTcp { target, timeout_ms } => (
+            MonitorProbeType::Tcp,
+            Some(target.clone()),
+            if enabled {
+                Some(probe_tcp(target, *timeout_ms).await)
+            } else {
+                None
+            },
+        ),
+        MonitorTarget::AgentExec {
+            program,
+            args,
+            target,
+            timeout_ms,
+        } => (
+            MonitorProbeType::Exec,
+            Some(
+                target
+                    .clone()
+                    .unwrap_or_else(|| format_command_preview(program, args)),
+            ),
+            if enabled {
+                Some(probe_exec(program, args, *timeout_ms).await)
+            } else {
+                None
+            },
+        ),
     };
 
     MonitorSpec::Agent {
         key: cfg.key.clone(),
         name: cfg.name.clone(),
-        probe_type: cfg.probe_type,
+        probe_type,
         target,
         public_url: cfg.public_url.clone(),
         interval_secs: cfg.interval_secs.or(Some(node_interval_secs)),

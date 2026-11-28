@@ -160,14 +160,14 @@ export async function runTick(
   for (let i = 0; i < dueMonitors.length; i += 6) {
     const slice = dueMonitors.slice(i, i + 6);
     const results = await Promise.all(
-      slice.map((m) => {
-        const probe = parseMonitorProbe(m.probe_json);
-        if (probe.from !== "hub") {
-          throw new Error(`Expected hub probe for monitor ${m.id}`);
-        }
-
-        return probeMonitor(probe);
-      }),
+      slice.map((m) =>
+        probeMonitor(
+          parseMonitorProbe(m.probe_json) as Extract<
+            ReturnType<typeof parseMonitorProbe>,
+            { from: "hub" }
+          >,
+        ),
+      ),
     );
     for (const [idx, res] of results.entries()) {
       probeResults.set(slice[idx].id, res);

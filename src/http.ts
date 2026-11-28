@@ -7,28 +7,34 @@ export const httpError = (
   message: string,
 ): HTTPException => new HTTPException(status, { message });
 
-async function readTextWithLimit(
-  body: ReadableStream<Uint8Array> | null,
+async function readStreamText(
+  body: ReadableStream<Uint8Array>,
   maxBytes: number,
+  onOverflow: "throw" | "truncate",
 ): Promise<string> {
-  if (!body) {
-    throw httpError(400, "Invalid JSON body");
-  }
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let text = "";
-  let total = 0;
+  let remaining = maxBytes;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) {
         break;
       }
-      total += value.byteLength;
-      if (total > maxBytes) {
-        throw httpError(413, "Request body too large");
+      if (value.byteLength > remaining) {
+        if (onOverflow === "throw") {
+          throw httpError(413, "Request body too large");
+        }
+        text += decoder.decode(value.subarray(0, remaining), { stream: true });
+
+        break;
       }
       text += decoder.decode(value, { stream: true });
+      remaining -= value.byteLength;
+      if (onOverflow === "truncate" && remaining === 0) {
+        break;
+      }
     }
   } finally {
     await reader.cancel().catch(() => {});
@@ -52,7 +58,10 @@ export async function readJson<T = unknown>(
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
     throw httpError(413, "Request body too large");
   }
-  const raw = await readTextWithLimit(c.req.raw.body, maxBytes);
+  if (!c.req.raw.body) {
+    throw httpError(400, "Invalid JSON body");
+  }
+  const raw = await readStreamText(c.req.raw.body, maxBytes, "throw");
   try {
     return JSON.parse(raw) as T;
   } catch {
@@ -78,24 +87,8 @@ export async function readBoundedText(
   if (!response.body) {
     return "";
   }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let text = "";
-  let remaining = maxBytes;
-  try {
-    while (remaining > 0) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      text += decoder.decode(value.subarray(0, remaining), { stream: true });
-      remaining -= value.byteLength;
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-  }
 
-  return text + decoder.decode();
+  return readStreamText(response.body, maxBytes, "truncate");
 }
 
 export async function readOptionalText(
@@ -105,8 +98,23 @@ export async function readOptionalText(
   if (c.req.method === "GET" || c.req.method === "HEAD" || !c.req.raw.body) {
     return null;
   }
-  const raw = await readBoundedText(c.req.raw as unknown as Response, maxBytes);
-  const trimmed = raw.trim();
 
-  return trimmed || null;
+  return (
+    (await readStreamText(c.req.raw.body, maxBytes, "truncate")).trim() || null
+  );
+}
+
+export async function readOptionalJson<T = unknown>(
+  c: Context,
+  maxBytes: number,
+): Promise<T | null> {
+  const raw = await readOptionalText(c, maxBytes);
+  if (!raw) {
+    return null;
+  }
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    throw httpError(400, "Invalid JSON body");
+  }
 }

@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use reqwest::Client;
-use serde::Serialize;
 
 use crate::config::AgentConfig;
 use crate::protocol::NodeReportPayload;
@@ -62,15 +61,11 @@ impl HubClient {
         })
     }
 
-    async fn post_json<T: Serialize>(
-        &self,
-        path: &str,
-        payload: &T,
-        include_enroll: bool,
-    ) -> Result<()> {
+    pub async fn post_report(&self, payload: &NodeReportPayload) -> Result<()> {
+        let path = "/api/v1/ingest/report";
         let url = format!("{}{path}", self.hub_url);
         let mut req = self.http.post(&url).bearer_auth(&self.token).json(payload);
-        if include_enroll && let Some(enroll) = &self.enroll_token {
+        if let Some(enroll) = &self.enroll_token {
             req = req.header("X-Uptarn-Enroll", enroll);
         }
 
@@ -85,9 +80,5 @@ impl HubClient {
         }
 
         Ok(())
-    }
-
-    pub async fn post_report(&self, payload: &NodeReportPayload) -> Result<()> {
-        self.post_json("/api/v1/ingest/report", payload, true).await
     }
 }

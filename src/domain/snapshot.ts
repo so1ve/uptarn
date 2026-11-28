@@ -704,10 +704,7 @@ export async function getNodeHistory(
   const flushedHours = new Set<number>();
   for (const row of hourlyRows) {
     flushedHours.add(row.ts);
-    const parsed = JSON.parse(row.values_json) as RecentSampleEntry[];
-    if (Array.isArray(parsed)) {
-      entries.push(...parsed);
-    }
+    entries.push(...(JSON.parse(row.values_json) as RecentSampleEntry[]));
   }
   for (const entry of parseRecentSamples(nodeRow.recent_samples_json)) {
     if (!flushedHours.has(Math.floor(entry[0] / 3600) * 3600)) {

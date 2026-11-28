@@ -147,11 +147,7 @@ fn parse_exit_output(
 }
 
 pub async fn collect_item(cfg: &ExecCollectorConfig) -> StructuredExecOutput {
-    let Some((program, args)) = cfg.command.split_first() else {
-        return failed_exec(cfg, "empty command in [[checks]]", None);
-    };
-
-    let output = match run_command_output(program, args, cfg.timeout_ms).await {
+    let output = match run_command_output(&cfg.program, &cfg.args, cfg.timeout_ms).await {
         Ok(Ok(out)) => out,
         Ok(Err(err)) => return failed_exec(cfg, format!("spawn failed: {err}"), None),
         Err(_) => {

@@ -16,7 +16,7 @@ pub async fn collect_mount(cfg: &MountConfig) -> MountSnapshot {
             "mount check timed out (stale mount?)",
         );
     };
-    let (used, total) = match joined.expect("statvfs worker panicked") {
+    let (used, total) = match joined.unwrap() {
         Ok(bytes) => bytes,
         Err(err) => {
             return MountSnapshot::failed(

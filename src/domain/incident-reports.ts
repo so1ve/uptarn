@@ -53,21 +53,13 @@ const newNoteId = (): string => `note_${crypto.randomUUID().slice(0, 8)}`;
 export const parseIncidentReportTargets = (raw: string): MaintenanceTarget[] =>
   JSON.parse(raw) as MaintenanceTarget[];
 
-export function parseIncidentReportUpdates(
+export const parseIncidentReportUpdates = (
   raw: string,
-): IncidentReportUpdate[] {
-  const list = JSON.parse(raw) as Partial<IncidentReportUpdate>[];
+): IncidentReportUpdate[] => JSON.parse(raw) as IncidentReportUpdate[];
 
-  return list.map((u, idx) => ({
-    id: u.id ?? `upd_${idx}`,
-    status: u.status ?? null,
-    message: u.message ?? "",
-    created_at: u.created_at ?? 0,
-  }));
-}
-
-export const toIncidentReportSummary = (
+const buildIncidentReportSummary = (
   row: IncidentReportRow,
+  updates: IncidentReportUpdate[],
 ): IncidentReportSummary => ({
   id: row.id,
   title: row.title,
@@ -75,11 +67,16 @@ export const toIncidentReportSummary = (
   impact: row.impact,
   is_public: row.is_public === 1,
   targets: parseIncidentReportTargets(row.targets_json),
-  updates: parseIncidentReportUpdates(row.updates_json),
+  updates,
   created_at: row.created_at,
   updated_at: row.updated_at,
   resolved_at: row.resolved_at,
 });
+
+export const toIncidentReportSummary = (
+  row: IncidentReportRow,
+): IncidentReportSummary =>
+  buildIncidentReportSummary(row, parseIncidentReportUpdates(row.updates_json));
 
 export const toIncidentNoteSummary = (
   row: IncidentNoteRow,
@@ -266,13 +263,15 @@ export async function appendIncidentReportUpdate(
     [nextStatus, JSON.stringify(updates), now, resolvedAt, id],
   );
 
-  return toIncidentReportSummary({
-    ...existing,
-    status: nextStatus,
-    updates_json: JSON.stringify(updates),
-    updated_at: now,
-    resolved_at: resolvedAt,
-  });
+  return buildIncidentReportSummary(
+    {
+      ...existing,
+      status: nextStatus,
+      updated_at: now,
+      resolved_at: resolvedAt,
+    },
+    updates,
+  );
 }
 
 export async function updateIncidentReportEntry(
@@ -311,11 +310,7 @@ export async function updateIncidentReportEntry(
     [JSON.stringify(updates), now, reportId],
   );
 
-  return toIncidentReportSummary({
-    ...existing,
-    updates_json: JSON.stringify(updates),
-    updated_at: now,
-  });
+  return buildIncidentReportSummary({ ...existing, updated_at: now }, updates);
 }
 
 export async function deleteIncidentReportEntry(
@@ -342,11 +337,7 @@ export async function deleteIncidentReportEntry(
     [JSON.stringify(next), now, reportId],
   );
 
-  return toIncidentReportSummary({
-    ...existing,
-    updates_json: JSON.stringify(next),
-    updated_at: now,
-  });
+  return buildIncidentReportSummary({ ...existing, updated_at: now }, next);
 }
 
 export async function deleteIncidentReport(

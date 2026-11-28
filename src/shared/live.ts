@@ -1,4 +1,4 @@
-import { memPercent, round1 } from "./format.ts";
+import { computeNetRates, memPercent, round1 } from "./format.ts";
 
 export const MAX_LIVE_POINTS = 100;
 export const MIN_LIVE_INTERVAL_SECS = 1;
@@ -145,28 +145,25 @@ export class LiveStateBuffer {
 
     const rxBytes = frame.rx_bytes ?? null;
     const txBytes = frame.tx_bytes ?? null;
-    let rxBps: number | null = prev?.rxBps ?? null;
-    let txBps: number | null = prev?.txBps ?? null;
-
+    let rxBps: number | null = null;
+    let txBps: number | null = null;
     if (rxBytes !== null && txBytes !== null) {
-      if (prev) {
-        const { prevRxBytes, prevTxBytes, prevNetTs } = prev;
-        if (
-          prevRxBytes !== null &&
-          prevTxBytes !== null &&
-          prevNetTs !== null &&
-          nowSecs > prevNetTs &&
-          rxBytes >= prevRxBytes &&
-          txBytes >= prevTxBytes
-        ) {
-          const dt = nowSecs - prevNetTs;
-          rxBps = round1((rxBytes - prevRxBytes) / dt);
-          txBps = round1((txBytes - prevTxBytes) / dt);
-        }
-      }
-    } else {
-      rxBps = null;
-      txBps = null;
+      const rates = computeNetRates(
+        prev
+          ? {
+              rxBytes: prev.prevRxBytes,
+              txBytes: prev.prevTxBytes,
+              at: prev.prevNetTs,
+              rxBps: prev.rxBps,
+              txBps: prev.txBps,
+            }
+          : null,
+        rxBytes,
+        txBytes,
+        nowSecs,
+      );
+      rxBps = rates.rxBps === null ? null : round1(rates.rxBps);
+      txBps = rates.txBps === null ? null : round1(rates.txBps);
     }
 
     const sample: LiveNodeSample = {

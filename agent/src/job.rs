@@ -102,9 +102,7 @@ pub async fn run_job_wrapper(
         base_url.starts_with("https://"),
     )?;
 
-    let (program, args) = cmd_parts
-        .split_first()
-        .expect("clap requires at least one command argument");
+    let (program, args) = cmd_parts.split_first().unwrap();
 
     let start_url = format!("{base_url}/start");
     if let Err(err) = send_ping(&client, &start_url, None, None).await {

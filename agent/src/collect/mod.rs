@@ -30,7 +30,7 @@ where
 
     let mut out = Vec::with_capacity(items.len());
     while let Some(res) = set.join_next().await {
-        out.push(res.expect("collector task panicked"));
+        out.push(res.unwrap());
     }
     out.sort_by_key(|(idx, _)| *idx);
 
