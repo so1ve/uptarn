@@ -263,6 +263,7 @@ const errorText = computed(() =>
     </div>
 
     <div
+      class="min-w-0"
       :class="
         adminMon
           ? 'order-4 col-span-3 lg:order-2 lg:col-span-1'
@@ -274,7 +275,7 @@ const errorText = computed(() =>
     </div>
 
     <div
-      class="flex items-baseline justify-between gap-2 font-mono text-xs tabular-nums lg:flex-col lg:items-end lg:gap-0.5"
+      class="flex min-w-0 items-baseline justify-between gap-2 font-mono text-xs tabular-nums lg:flex-col lg:items-end lg:gap-0.5"
       :class="
         adminMon
           ? 'order-5 col-span-3 lg:order-4 lg:col-span-1'
@@ -283,7 +284,7 @@ const errorText = computed(() =>
     >
       <span
         v-if="errorText"
-        class="truncate text-red-500 dark:text-red-400"
+        class="min-w-0 max-w-full truncate text-red-500 dark:text-red-400"
         :title="errorText"
       >
         {{ errorText }}
@@ -304,7 +305,7 @@ const errorText = computed(() =>
         <span>{{ Math.round(monitor.last_latency_ms) }} ms</span>
       </span>
 
-      <span class="text-[11px] text-dimmed">
+      <span class="shrink-0 text-[11px] text-dimmed">
         {{ formatAge(monitor.last_checked_at, now) }}
       </span>
     </div>
