@@ -18,6 +18,7 @@ export interface MonitorConfigFields {
   probe_json: string;
   public_url: string | null;
   interval_secs: number;
+  failure_threshold: number | null;
   enabled: number;
   is_public: number;
   public_managed: number;
@@ -29,6 +30,7 @@ export const MONITOR_CONFIG_KEYS = [
   "probe_json",
   "public_url",
   "interval_secs",
+  "failure_threshold",
   "enabled",
   "is_public",
   "public_managed",
@@ -259,8 +261,8 @@ export function buildMonitorUpsertStatements(
   const statements: SqlStatement[] = [
     {
       sql: `INSERT INTO monitors
-            (id, name, group_name, probe_from, probe_json, public_url, interval_secs, enabled, is_public, public_managed, managed_by_node_id, sort_order, created_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, COALESCE((SELECT MAX(sort_order) + 1 FROM monitors), 0), ?12)
+            (id, name, group_name, probe_from, probe_json, public_url, interval_secs, failure_threshold, enabled, is_public, public_managed, managed_by_node_id, sort_order, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, COALESCE((SELECT MAX(sort_order) + 1 FROM monitors), 0), ?13)
             ON CONFLICT(id) DO UPDATE SET
               name = excluded.name,
               group_name = CASE
@@ -272,6 +274,11 @@ export function buildMonitorUpsertStatements(
               probe_json = excluded.probe_json,
               public_url = excluded.public_url,
               interval_secs = excluded.interval_secs,
+              failure_threshold = CASE
+                WHEN excluded.managed_by_node_id IS NULL
+                THEN excluded.failure_threshold
+                ELSE monitors.failure_threshold
+              END,
               enabled = excluded.enabled,
               is_public = CASE
                 WHEN excluded.managed_by_node_id IS NULL OR excluded.public_managed = 1
@@ -288,6 +295,7 @@ export function buildMonitorUpsertStatements(
         mon.probe_json,
         mon.public_url,
         mon.interval_secs,
+        mon.failure_threshold,
         mon.enabled,
         mon.is_public,
         mon.public_managed,
@@ -351,6 +359,7 @@ export async function upsertMonitor(
       probe_json: probeJson,
       public_url: parsed.public_url,
       interval_secs: parsed.interval_secs,
+      failure_threshold: parsed.failure_threshold,
       enabled: parsed.enabled ? 1 : 0,
       is_public: parsed.is_public ? 1 : 0,
       public_managed: 0,
@@ -381,6 +390,7 @@ export async function updateMonitor(
     is_public?: boolean;
     public_url?: string | null;
     group?: string | null;
+    failure_threshold?: number | null;
   },
 ): Promise<boolean> {
   const existing = await db.first<{
@@ -411,6 +421,10 @@ export async function updateMonitor(
   if (patch.group !== undefined) {
     params.push(patch.group);
     sets.push(`group_name = ?${params.length}`);
+  }
+  if (patch.failure_threshold !== undefined) {
+    params.push(patch.failure_threshold);
+    sets.push(`failure_threshold = ?${params.length}`);
   }
   params.push(monitorId);
   const res = await db.run(

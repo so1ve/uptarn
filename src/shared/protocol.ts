@@ -148,6 +148,7 @@ export interface MonitorInput {
   expected_body?: string | null;
   timeout_ms?: number;
   interval_secs?: number;
+  failure_threshold?: number | null;
   enabled?: boolean;
   is_public?: boolean;
 }
@@ -193,6 +194,7 @@ export interface NodeSummary {
   primary_mount: string | null;
   interval_secs: number;
   grace_secs: number;
+  grace_managed: boolean;
   muted_until: number;
   created_at: number;
   last_seen_at: number | null;
@@ -217,6 +219,7 @@ export interface MonitorSummary {
   probe: MonitorProbe;
   public_url: string | null;
   interval_secs: number;
+  failure_threshold: number | null;
   enabled: boolean;
   is_public: boolean;
   public_managed: boolean;

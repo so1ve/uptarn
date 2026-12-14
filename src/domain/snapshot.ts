@@ -84,6 +84,7 @@ interface NodeCoreRow {
 interface SnapshotNodeRow extends NodeCoreRow {
   is_public: number;
   public_managed: number;
+  grace_managed: number;
   muted_until: number;
   created_at: number;
   prev_net_at: number | null;
@@ -477,7 +478,7 @@ export async function getDashboardSnapshot(
       sql: "SELECT id, name, device_type, backed_up, created_at, last_used_at FROM admin_passkeys ORDER BY created_at DESC",
     },
     {
-      sql: `SELECT id, label, group_name, is_public, public_managed, primary_mount, interval_secs, grace_secs, muted_until, created_at,
+      sql: `SELECT id, label, group_name, is_public, public_managed, primary_mount, interval_secs, grace_secs, grace_managed, muted_until, created_at,
                    last_seen_at, prev_net_at, rx_bps, tx_bps, month_rx_bytes, month_tx_bytes, traffic_reset_day, traffic_period_start,
                    system_json, mounts_json, checks_json, series_json, info_json, spark_json, monitor_states_json, agent_version
             FROM nodes ORDER BY sort_order ASC, id ASC`,
@@ -547,6 +548,7 @@ export async function getDashboardSnapshot(
       primary_mount: row.primary_mount,
       interval_secs: row.interval_secs,
       grace_secs: row.grace_secs,
+      grace_managed: row.grace_managed === 1,
       muted_until: row.muted_until,
       created_at: row.created_at,
       last_seen_at: row.last_seen_at,
@@ -599,6 +601,7 @@ export async function getDashboardSnapshot(
       probe: parseMonitorProbe(row.probe_json),
       public_url: row.public_url,
       interval_secs: row.interval_secs,
+      failure_threshold: row.failure_threshold ?? null,
       enabled: row.enabled === 1,
       is_public: row.is_public === 1,
       public_managed: row.public_managed === 1,

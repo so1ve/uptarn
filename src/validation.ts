@@ -431,6 +431,7 @@ function parseNodeMonitorSpec(
       group: _group,
       is_public: _pub,
       public_url: _pubUrl,
+      failure_threshold: _failureThreshold,
       ...spec
     } = parseMonitorInput({ ...obj, id: key });
 
@@ -508,6 +509,10 @@ export function parseMonitorInput(raw: MonitorInput | unknown) {
     expected_body: str(obj.expected_body, "expected_body", 256) ?? null,
     timeout_ms: int(obj.timeout_ms, "timeout_ms", 500, 30_000) ?? 8000,
     interval_secs: int(obj.interval_secs, "interval_secs", 30, 86_400) ?? 60,
+    failure_threshold:
+      obj.failure_threshold === undefined || obj.failure_threshold === null
+        ? null
+        : reqInt(obj.failure_threshold, "failure_threshold", 1, 10),
     enabled: bool(obj.enabled, "enabled") ?? true,
     is_public: bool(obj.is_public, "is_public") ?? true,
   };
@@ -559,6 +564,7 @@ export function parseMonitorPatch(raw: unknown): {
   is_public?: boolean;
   public_url?: string | null;
   group?: string | null;
+  failure_threshold?: number | null;
 } {
   const obj = asObj(raw, "monitor patch");
   const isPublic = bool(obj.is_public, "is_public");
@@ -568,18 +574,29 @@ export function parseMonitorPatch(raw: unknown): {
   const group = Object.hasOwn(obj, "group")
     ? normalizeGroup(obj.group)
     : undefined;
+  const failureThreshold = Object.hasOwn(obj, "failure_threshold")
+    ? obj.failure_threshold === null
+      ? null
+      : reqInt(obj.failure_threshold, "failure_threshold", 1, 10)
+    : undefined;
   if (
     isPublic === undefined &&
     publicUrl === undefined &&
-    group === undefined
+    group === undefined &&
+    failureThreshold === undefined
   ) {
-    bad("At least one of is_public, public_url, or group is required");
+    bad(
+      "At least one of is_public, public_url, group, or failure_threshold is required",
+    );
   }
 
   return {
     ...(isPublic === undefined ? {} : { is_public: isPublic }),
     ...(publicUrl === undefined ? {} : { public_url: publicUrl }),
     ...(group === undefined ? {} : { group }),
+    ...(failureThreshold === undefined
+      ? {}
+      : { failure_threshold: failureThreshold }),
   };
 }
 
@@ -593,6 +610,7 @@ export function parseNodePatch(raw: unknown): {
   primary_mount?: string | null;
   group?: string | null;
   traffic_reset_day?: number;
+  grace_secs?: number;
 } {
   const obj = asObj(raw, "node patch");
   const isPublic = bool(obj.is_public, "is_public");
@@ -603,14 +621,16 @@ export function parseNodePatch(raw: unknown): {
     ? normalizeGroup(obj.group)
     : undefined;
   const trafficResetDay = parseTrafficResetDay(obj.traffic_reset_day);
+  const graceSecs = int(obj.grace_secs, "grace_secs", 10, 604_800);
   if (
     isPublic === undefined &&
     primaryMount === undefined &&
     group === undefined &&
-    trafficResetDay === undefined
+    trafficResetDay === undefined &&
+    graceSecs === undefined
   ) {
     bad(
-      "At least one of is_public, primary_mount, group, or traffic_reset_day is required",
+      "At least one of is_public, primary_mount, group, traffic_reset_day, or grace_secs is required",
     );
   }
 
@@ -621,6 +641,7 @@ export function parseNodePatch(raw: unknown): {
     ...(trafficResetDay === undefined
       ? {}
       : { traffic_reset_day: trafficResetDay }),
+    ...(graceSecs === undefined ? {} : { grace_secs: graceSecs }),
   };
 }
 

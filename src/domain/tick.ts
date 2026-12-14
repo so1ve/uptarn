@@ -40,6 +40,7 @@ interface TickMonitorRow {
   probe_json: string;
   managed_by_node_id: string | null;
   interval_secs: number;
+  failure_threshold: number | null;
   enabled: number;
   muted_until: number;
 }
@@ -97,7 +98,7 @@ const POST_PROBE_SQL = `SELECT
   (SELECT json_group_array(json_object(
     'id', id, 'name', name, 'probe_from', probe_from, 'probe_json', probe_json,
     'managed_by_node_id', managed_by_node_id, 'interval_secs', interval_secs,
-    'enabled', enabled, 'muted_until', muted_until
+    'failure_threshold', failure_threshold, 'enabled', enabled, 'muted_until', muted_until
   )) FROM monitors WHERE enabled = 1) AS monitors_json,
   (SELECT json_group_array(json_object(
     'id', id, 'label', label, 'interval_secs', interval_secs,
@@ -293,7 +294,7 @@ export async function runTick(
       summary: res.ok
         ? monitorOkSummary(probe.type, res)
         : (res.error ?? "Request failed"),
-      threshold: settings.failureThreshold,
+      threshold: m.failure_threshold ?? settings.failureThreshold,
       targetMutedUntil: Math.max(
         m.muted_until,
         maintenanceMuteUntil(activeMaintenances, "monitor", m.id),

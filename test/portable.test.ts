@@ -3361,4 +3361,187 @@ describe("uptarn portable server", () => {
     expect(delAgain.status).toBe(404);
   });
 
+  it("supports per-monitor failure_threshold overrides and hub-editable node grace_secs", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(20_000 * 1000);
+    const config = loadConfig({
+      PUBLIC_BASE_URL: "https://status.example.com",
+      ADMIN_TOKEN: "admin-tok",
+      FAILURE_THRESHOLD: "2",
+    });
+    const app = createApp(db, config);
+    const adminHeaders = {
+      "Authorization": "Bearer admin-tok",
+      "Content-Type": "application/json",
+    };
+
+    // 1. Hub monitor with per-monitor failure_threshold = 4 (global default is 2).
+    const monRes = await app.request("/api/v1/admin/monitors", {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: "emby",
+        name: "Emby",
+        url: "https://emby.example.com/ping",
+        timeout_ms: 15_000,
+        failure_threshold: 4,
+      }),
+    });
+
+    expect(monRes.status).toBe(200);
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response("down", { status: 503 }));
+
+    try {
+      for (let i = 1; i <= 3; i += 1) {
+        vi.setSystemTime((20_000 + i * 60) * 1000);
+        await runTick(db, config, { forceMonitors: true });
+      }
+      const snap3 = await (
+        await app.request("/api/v1/admin/snapshot", { headers: adminHeaders })
+      ).json<DashboardSnapshot>();
+      const inc3 = snap3.incidents.find(
+        (inc) => inc.incident_key === "monitor:emby",
+      );
+
+      expect(inc3?.state).toBe("failing");
+      expect(inc3?.consecutive_failures).toBe(3);
+
+      // 4th consecutive failure opens the incident.
+      vi.setSystemTime((20_000 + 240) * 1000);
+      await runTick(db, config, { forceMonitors: true });
+      const snap4 = await (
+        await app.request("/api/v1/admin/snapshot", { headers: adminHeaders })
+      ).json<DashboardSnapshot>();
+
+      expect(
+        snap4.incidents.find((inc) => inc.incident_key === "monitor:emby")
+          ?.state,
+      ).toBe("open");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    // 2. Node grace_secs editable via PATCH when agent omits grace_secs, locked (409) when agent sets it.
+    const nodeCreate = await app.request("/api/v1/admin/nodes", {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: "home",
+        label: "Home",
+        interval_secs: 60,
+        grace_secs: 120,
+      }),
+    });
+
+    expect(nodeCreate.status).toBe(201);
+
+    const { token } = await nodeCreate.json<{ token: string }>();
+
+    // Agent reports without grace_secs -> grace_managed is false; monitor threshold override works too.
+    await ingestNodeReport(
+      db,
+      config,
+      {
+        node_id: "home",
+        label: "Home",
+        interval_secs: 60,
+        system: { uptime_secs: 100 },
+        monitors: [
+          {
+            key: "qb",
+            name: "qBittorrent",
+            from: "agent",
+            type: "http",
+            target: "http://127.0.0.1:8080",
+            result: { ok: true, http_status: 200, latency_ms: 5 },
+          },
+        ],
+      },
+      token,
+    );
+
+    const patchGrace = await app.request("/api/v1/admin/nodes/home", {
+      method: "PATCH",
+      headers: adminHeaders,
+      body: JSON.stringify({ grace_secs: 300 }),
+    });
+
+    expect(patchGrace.status).toBe(200);
+
+    // Override failure_threshold on agent-managed monitor via PATCH.
+    const patchMon = await app.request("/api/v1/admin/monitors/home%3Aqb", {
+      method: "PATCH",
+      headers: adminHeaders,
+      body: JSON.stringify({ failure_threshold: 3 }),
+    });
+
+    expect(patchMon.status).toBe(200);
+
+    // Next report without grace_secs preserves hub-edited grace_secs (300) and failure_threshold (3),
+    // and failing twice keeps agent monitor in "failing" (below override 3, even though global is 2).
+    for (let i = 1; i <= 2; i += 1) {
+      vi.setSystemTime((20_300 + i * 60) * 1000);
+      await ingestNodeReport(
+        db,
+        config,
+        {
+          node_id: "home",
+          label: "Home",
+          interval_secs: 60,
+          system: { uptime_secs: 100 + i * 60 },
+          monitors: [
+            {
+              key: "qb",
+              name: "qBittorrent",
+              from: "agent",
+              type: "http",
+              target: "http://127.0.0.1:8080",
+              result: { ok: false, error: "timeout" },
+            },
+          ],
+        },
+        token,
+      );
+    }
+
+    const snapAgent = await (
+      await app.request("/api/v1/admin/snapshot", { headers: adminHeaders })
+    ).json<DashboardSnapshot>();
+    const homeNode = snapAgent.nodes.find((n) => n.id === "home")!;
+    const qbMon = snapAgent.monitors.find((m) => m.id === "home:qb")!;
+
+    expect(homeNode.grace_secs).toBe(300);
+    expect(homeNode.grace_managed).toBeFalsy();
+    expect(qbMon.failure_threshold).toBe(3);
+    expect(
+      snapAgent.incidents.find((inc) => inc.incident_key === "monitor:home:qb")
+        ?.state,
+    ).toBe("failing");
+
+    // Agent explicitly reporting grace_secs marks grace_managed = true and rejects hub PATCH with 409.
+    vi.setSystemTime((20_300 + 180) * 1000);
+    await ingestNodeReport(
+      db,
+      config,
+      {
+        node_id: "home",
+        label: "Home",
+        interval_secs: 60,
+        grace_secs: 600,
+        system: { uptime_secs: 400 },
+      },
+      token,
+    );
+
+    const lockedGrace = await app.request("/api/v1/admin/nodes/home", {
+      method: "PATCH",
+      headers: adminHeaders,
+      body: JSON.stringify({ grace_secs: 240 }),
+    });
+
+    expect(lockedGrace.status).toBe(409);
+  });
 });

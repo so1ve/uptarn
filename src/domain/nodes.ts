@@ -305,17 +305,24 @@ export async function updateNode(
     primary_mount?: string | null;
     group?: string | null;
     traffic_reset_day?: number;
+    grace_secs?: number;
   },
 ): Promise<boolean> {
-  const existing = await db.first<{ public_managed: number }>(
-    "SELECT public_managed FROM nodes WHERE id = ?1",
-    [nodeId],
-  );
+  const existing = await db.first<{
+    public_managed: number;
+    grace_managed: number;
+  }>("SELECT public_managed, grace_managed FROM nodes WHERE id = ?1", [nodeId]);
   if (!existing) {
     return false;
   }
   if (patch.is_public !== undefined && existing.public_managed === 1) {
     throw httpError(409, `Node "${nodeId}" visibility is managed by its agent`);
+  }
+  if (patch.grace_secs !== undefined && existing.grace_managed === 1) {
+    throw httpError(
+      409,
+      `Node "${nodeId}" grace period is managed by its agent`,
+    );
   }
   const sets: string[] = [];
   const params: (string | number | null)[] = [];
@@ -336,6 +343,10 @@ export async function updateNode(
     sets.push(`traffic_reset_day = ?${params.length}`);
     params.push(trafficPeriodStart(unixNow(), patch.traffic_reset_day));
     sets.push(`traffic_period_start = ?${params.length}`);
+  }
+  if (patch.grace_secs !== undefined) {
+    params.push(patch.grace_secs);
+    sets.push(`grace_secs = ?${params.length}`);
   }
   params.push(nodeId);
   const res = await db.run(
@@ -432,6 +443,7 @@ function buildManagedMonitorStatements(
       public_url: publicUrl,
       interval_secs:
         spec.interval_secs ?? (spec.from === "agent" ? nodeIntervalSecs : 60),
+      failure_threshold: prev?.failure_threshold ?? null,
       enabled: (spec.enabled ?? true) ? 1 : 0,
       is_public: isPublic,
       public_managed: publicManaged,
@@ -477,7 +489,7 @@ function buildManagedMonitorStatements(
         summary: probeRes.ok
           ? monitorOkSummary(spec.type, probeRes)
           : (probeRes.error ?? "Check failed"),
-        threshold: failureThreshold,
+        threshold: prev?.failure_threshold ?? failureThreshold,
         targetMutedUntil: Math.max(
           prev?.muted_until ?? 0,
           maintenanceMuteUntil(activeMaintenances, "monitor", id),
@@ -814,7 +826,7 @@ const INGEST_CONTEXT_SQL = `SELECT
     SELECT json_group_array(json_object(
       'id', id, 'name', name, 'probe_from', probe_from,
       'probe_json', probe_json, 'public_url', public_url,
-      'interval_secs', interval_secs, 'enabled', enabled,
+      'interval_secs', interval_secs, 'failure_threshold', failure_threshold, 'enabled', enabled,
       'is_public', is_public, 'public_managed', public_managed,
       'muted_until', muted_until
     )) FROM monitors WHERE managed_by_node_id = ?1
@@ -904,6 +916,7 @@ export async function ingestNodeReport(
   const nodeId = payload.node_id;
   const label = payload.label ?? existing?.label ?? nodeId;
   const intervalSecs = payload.interval_secs ?? existing?.interval_secs ?? 60;
+  const graceManaged = payload.grace_secs === undefined ? 0 : 1;
   const graceSecs = payload.grace_secs ?? existing?.grace_secs ?? 120;
   const mutedUntil = Math.max(
     existing?.muted_until ?? 0,
@@ -1018,29 +1031,31 @@ export async function ingestNodeReport(
     const sets: string[] = [
       "interval_secs = ?1",
       "grace_secs = ?2",
-      "public_managed = ?3",
-      "last_seen_at = ?4",
-      "prev_rx_bytes = ?5",
-      "prev_tx_bytes = ?6",
-      "prev_net_at = COALESCE(?7, prev_net_at)",
-      "rx_bps = ?8",
-      "tx_bps = ?9",
-      "month_rx_bytes = ?10",
-      "month_tx_bytes = ?11",
-      "traffic_period_start = ?12",
-      "system_json = ?13",
-      "mounts_json = ?14",
-      "checks_json = ?15",
-      "series_json = ?16",
-      "info_json = ?17",
-      "spark_json = ?18",
-      "recent_samples_json = ?19",
-      "monitor_states_json = ?20",
-      "agent_version = COALESCE(?21, agent_version)",
+      "grace_managed = ?3",
+      "public_managed = ?4",
+      "last_seen_at = ?5",
+      "prev_rx_bytes = ?6",
+      "prev_tx_bytes = ?7",
+      "prev_net_at = COALESCE(?8, prev_net_at)",
+      "rx_bps = ?9",
+      "tx_bps = ?10",
+      "month_rx_bytes = ?11",
+      "month_tx_bytes = ?12",
+      "traffic_period_start = ?13",
+      "system_json = ?14",
+      "mounts_json = ?15",
+      "checks_json = ?16",
+      "series_json = ?17",
+      "info_json = ?18",
+      "spark_json = ?19",
+      "recent_samples_json = ?20",
+      "monitor_states_json = ?21",
+      "agent_version = COALESCE(?22, agent_version)",
     ];
     const params: SqlParam[] = [
       intervalSecs,
       graceSecs,
+      graceManaged,
       publicManaged,
       now,
       rxBytes,
@@ -1077,18 +1092,19 @@ export async function ingestNodeReport(
   } else {
     statements.push({
       sql: `INSERT INTO nodes (
-              id, label, token_hash, interval_secs, grace_secs, is_public, public_managed, sort_order, created_at,
+              id, label, token_hash, interval_secs, grace_secs, grace_managed, is_public, public_managed, sort_order, created_at,
               last_seen_at, prev_rx_bytes, prev_tx_bytes, prev_net_at,
               rx_bps, tx_bps, month_rx_bytes, month_tx_bytes, traffic_period_start,
               system_json, mounts_json, checks_json, series_json, info_json, spark_json,
               recent_samples_json, monitor_states_json, agent_version
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, COALESCE((SELECT MAX(sort_order) + 1 FROM nodes), 0), ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)`,
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, COALESCE((SELECT MAX(sort_order) + 1 FROM nodes), 0), ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)`,
       params: [
         nodeId,
         label,
         incomingHash,
         intervalSecs,
         graceSecs,
+        graceManaged,
         isPublic,
         publicManaged,
         now,

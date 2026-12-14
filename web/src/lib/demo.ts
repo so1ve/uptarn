@@ -345,6 +345,7 @@ function createInitialState(): DemoState {
       primary_mount: null,
       interval_secs: 60,
       grace_secs: 120,
+      grace_managed: false,
       muted_until: 0,
       created_at: now - 54 * 86_400,
       last_seen_at: now - 14,
@@ -423,6 +424,7 @@ function createInitialState(): DemoState {
       primary_mount: null,
       interval_secs: 60,
       grace_secs: 120,
+      grace_managed: false,
       muted_until: 0,
       created_at: now - 89 * 86_400,
       last_seen_at: now - 19,
@@ -478,6 +480,7 @@ function createInitialState(): DemoState {
       primary_mount: null,
       interval_secs: 60,
       grace_secs: 120,
+      grace_managed: false,
       muted_until: 0,
       created_at: now - 23 * 86_400,
       last_seen_at: now - 11,
@@ -538,6 +541,7 @@ function createInitialState(): DemoState {
       primary_mount: null,
       interval_secs: 60,
       grace_secs: 120,
+      grace_managed: false,
       muted_until: 0,
       created_at: now - 37 * 86_400,
       last_seen_at: now - 9,
@@ -667,6 +671,7 @@ function createInitialState(): DemoState {
       primary_mount: null,
       interval_secs: 60,
       grace_secs: 120,
+      grace_managed: false,
       muted_until: 0,
       created_at: now - 118 * 86_400,
       last_seen_at: now - 23,
@@ -729,6 +734,7 @@ function createInitialState(): DemoState {
       primary_mount: null,
       interval_secs: 60,
       grace_secs: 120,
+      grace_managed: false,
       muted_until: 0,
       created_at: now - 74 * 86_400,
       last_seen_at: now - 16,
@@ -864,6 +870,7 @@ function createInitialState(): DemoState {
     },
     public_url: publicUrl,
     interval_secs: 60,
+    failure_threshold: null,
     enabled: true,
     is_public: isPublic,
     public_managed: false,
@@ -951,6 +958,7 @@ function createInitialState(): DemoState {
       },
       public_url: null,
       interval_secs: 60,
+      failure_threshold: null,
       enabled: true,
       is_public: false,
       public_managed: false,
@@ -975,6 +983,7 @@ function createInitialState(): DemoState {
       },
       public_url: null,
       interval_secs: 60,
+      failure_threshold: null,
       enabled: true,
       is_public: false,
       public_managed: false,
@@ -999,6 +1008,7 @@ function createInitialState(): DemoState {
       },
       public_url: null,
       interval_secs: 60,
+      failure_threshold: null,
       enabled: true,
       is_public: true,
       public_managed: true,
@@ -1603,6 +1613,7 @@ export async function demoApiFetch<T = Record<string, unknown>>(
       primary_mount: null,
       interval_secs: Number(payload.interval_secs ?? 60),
       grace_secs: Number(payload.grace_secs ?? 120),
+      grace_managed: false,
       muted_until: 0,
       created_at: now,
       last_seen_at: null,
@@ -1677,6 +1688,18 @@ export async function demoApiFetch<T = Record<string, unknown>>(
           Math.max(1, Math.floor(payload.traffic_reset_day)),
         );
       }
+      if (typeof payload.grace_secs === "number") {
+        if (node.grace_managed) {
+          throw new ApiError(
+            409,
+            `Node "${nodeId}" grace period is managed by its agent`,
+          );
+        }
+        node.grace_secs = Math.min(
+          604_800,
+          Math.max(10, Math.floor(payload.grace_secs)),
+        );
+      }
 
       return { ok: true, ...payload } as T;
     }
@@ -1717,6 +1740,7 @@ export async function demoApiFetch<T = Record<string, unknown>>(
       existing.probe = probe;
       existing.public_url = input.public_url ?? null;
       existing.interval_secs = input.interval_secs ?? 60;
+      existing.failure_threshold = input.failure_threshold ?? null;
       existing.enabled = input.enabled ?? true;
       existing.is_public = input.is_public ?? true;
     } else {
@@ -1727,6 +1751,7 @@ export async function demoApiFetch<T = Record<string, unknown>>(
         probe,
         public_url: input.public_url ?? null,
         interval_secs: input.interval_secs ?? 60,
+        failure_threshold: input.failure_threshold ?? null,
         enabled: input.enabled ?? true,
         is_public: input.is_public ?? true,
         public_managed: false,
@@ -1778,6 +1803,12 @@ export async function demoApiFetch<T = Record<string, unknown>>(
         mon.group =
           typeof payload.group === "string" && payload.group.trim()
             ? payload.group.trim()
+            : null;
+      }
+      if (Object.hasOwn(payload, "failure_threshold")) {
+        mon.failure_threshold =
+          typeof payload.failure_threshold === "number"
+            ? Math.min(10, Math.max(1, Math.floor(payload.failure_threshold)))
             : null;
       }
 

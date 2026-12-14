@@ -418,11 +418,10 @@ describe("D1 write-volume optimizations", () => {
         );
       }
 
-      const mig17 = fs.readFileSync(
-        path.join(migrationsDir, "0017_compact_runtime.sql"),
-        "utf8",
-      );
-      await legacy.batch(splitSql(mig17).map((s) => ({ sql: s })));
+      for (const file of files.filter((f) => f >= "0017_compact_runtime.sql")) {
+        const sql = fs.readFileSync(path.join(migrationsDir, file), "utf8");
+        await legacy.batch(splitSql(sql).map((s) => ({ sql: s })));
+      }
 
       vi.useFakeTimers();
       vi.setSystemTime(7320 * 1000);
