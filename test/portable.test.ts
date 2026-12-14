@@ -1415,8 +1415,38 @@ describe("uptarn portable server", () => {
     expect(stalePg.last_checked_at).toBe(10_180);
     expect(stalePg.last_error).toContain("No report from homelab");
     expect(stalePg.samples.at(-1)?.ok).toBeFalsy();
+    // Parent node offline suppresses child monitor stale alert spam.
     expect(
       snapStale.incidents.some(
+        (inc) =>
+          inc.incident_key === "node:homelab:offline" && inc.state === "open",
+      ),
+    ).toBeTruthy();
+    expect(
+      snapStale.incidents.some(
+        (inc) => inc.incident_key === "monitor:homelab:pg",
+      ),
+    ).toBeFalsy();
+
+    // When the node itself IS reporting (online), a stale child monitor still opens an incident.
+    vi.setSystemTime((10_180 + 250) * 1000);
+    await ingestNodeReport(
+      db,
+      config,
+      {
+        node_id: "homelab",
+        label: "Homelab",
+        system: { uptime_secs: 600 },
+      },
+      token,
+    );
+    await runTick(db, config);
+    const snapNodeOnlineStaleChild = await (
+      await app.request("/api/v1/admin/snapshot", { headers: adminHeaders })
+    ).json<DashboardSnapshot>();
+
+    expect(
+      snapNodeOnlineStaleChild.incidents.some(
         (inc) =>
           inc.incident_key === "monitor:homelab:pg" && inc.state === "open",
       ),
@@ -1903,6 +1933,9 @@ describe("uptarn portable server", () => {
 
     expect(apiMon.has_latency).toBeTruthy();
     expect(execMon.has_latency).toBeFalsy();
+    expect(
+      pub.incidents.some((inc) => inc.target_key === execMon.key),
+    ).toBeFalsy();
 
     expect(pub.incidents).toEqual(
       expect.arrayContaining([
@@ -1913,14 +1946,6 @@ describe("uptarn portable server", () => {
           state: "open",
           resolved_at: null,
           reason: "Offline",
-        }),
-        expect.objectContaining({
-          target_type: "monitor",
-          target_key: execMon.key,
-          name: "Queue Worker",
-          state: "open",
-          resolved_at: null,
-          reason: "Failed",
         }),
         expect.objectContaining({
           target_type: "monitor",
@@ -1941,7 +1966,7 @@ describe("uptarn portable server", () => {
         }),
       ]),
     );
-    expect(pub.incidents).toHaveLength(4);
+    expect(pub.incidents).toHaveLength(3);
     expect(pub.incidents.at(-1)?.state).toBe("resolved");
   });
 
@@ -3335,4 +3360,5 @@ describe("uptarn portable server", () => {
 
     expect(delAgain.status).toBe(404);
   });
+
 });

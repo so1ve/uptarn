@@ -203,11 +203,15 @@ export async function runTick(
   let appliedProbes = 0;
 
   const nodeMonitorStatesById = new Map<string, MonitorStateMap>();
+  const offlineNodeIds = new Set<string>();
   for (const node of nodes) {
     nodeMonitorStatesById.set(
       node.id,
       parseMonitorStateMap(node.monitor_states_json),
     );
+    if (now > node.last_seen_at + node.interval_secs + node.grace_secs) {
+      offlineNodeIds.add(node.id);
+    }
   }
   const dirtyAgentNodes = new Set<string>();
 
@@ -255,19 +259,21 @@ export async function runTick(
           };
           dirtyAgentNodes.add(m.managed_by_node_id);
         }
-        observations.push({
-          incidentKey: `monitor:${m.id}`,
-          targetType: "monitor",
-          targetId: m.id,
-          label: `Monitor: ${m.name}`,
-          failing: true,
-          summary: staleSummary,
-          threshold: 1,
-          targetMutedUntil: Math.max(
-            m.muted_until,
-            maintenanceMuteUntil(activeMaintenances, "monitor", m.id),
-          ),
-        });
+        if (!offlineNodeIds.has(m.managed_by_node_id)) {
+          observations.push({
+            incidentKey: `monitor:${m.id}`,
+            targetType: "monitor",
+            targetId: m.id,
+            label: `Monitor: ${m.name}`,
+            failing: true,
+            summary: staleSummary,
+            threshold: 1,
+            targetMutedUntil: Math.max(
+              m.muted_until,
+              maintenanceMuteUntil(activeMaintenances, "monitor", m.id),
+            ),
+          });
+        }
       }
 
       continue;
@@ -306,7 +312,7 @@ export async function runTick(
   }
 
   for (const node of nodes) {
-    if (now > node.last_seen_at + node.interval_secs + node.grace_secs) {
+    if (offlineNodeIds.has(node.id)) {
       observations.push({
         incidentKey: `node:${node.id}:offline`,
         targetType: "node",
