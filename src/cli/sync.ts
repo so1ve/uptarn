@@ -35,6 +35,7 @@ export type SyncMonitorEntry =
       is_public?: boolean;
       public_url?: string | null;
       group?: string | null;
+      failure_threshold?: number | null;
     };
 
 export interface SyncSpec {
@@ -81,6 +82,7 @@ export interface SyncPlan {
       is_public?: boolean;
       public_url?: string | null;
       group?: string | null;
+      failure_threshold?: number | null;
     };
     changes: string[];
   }[];
@@ -212,7 +214,8 @@ export function parseSyncSpec(raw: unknown): SyncSpec {
         const hasPatch =
           mon.is_public !== undefined ||
           Object.hasOwn(mon, "public_url") ||
-          Object.hasOwn(mon, "group");
+          Object.hasOwn(mon, "group") ||
+          Object.hasOwn(mon, "failure_threshold");
         const patch = hasPatch ? parseMonitorPatch(mon) : {};
 
         return { kind: "override", id: mon.id.trim(), ...patch };
@@ -269,6 +272,7 @@ const HUB_MONITOR_DIFF_KEYS = [
   "expected_body",
   "timeout_ms",
   "interval_secs",
+  "failure_threshold",
   "enabled",
   "is_public",
 ] as const;
@@ -290,6 +294,7 @@ function diffMonitor(
           expected_body: current.probe.expected_body,
           timeout_ms: current.probe.timeout_ms,
           interval_secs: current.interval_secs,
+          failure_threshold: current.failure_threshold,
           enabled: current.enabled,
           is_public: current.is_public,
         }
@@ -512,6 +517,7 @@ export function computeSyncPlan(
           is_public?: boolean;
           public_url?: string | null;
           group?: string | null;
+          failure_threshold?: number | null;
         } = {};
         const changes: string[] = [];
         if (
@@ -544,6 +550,15 @@ export function computeSyncPlan(
           patch.group = desired.group;
           changes.push(
             `group: ${JSON.stringify(existing.group)} -> ${JSON.stringify(desired.group)}`,
+          );
+        }
+        if (
+          desired.failure_threshold !== undefined &&
+          desired.failure_threshold !== existing.failure_threshold
+        ) {
+          patch.failure_threshold = desired.failure_threshold;
+          changes.push(
+            `failure_threshold: ${String(existing.failure_threshold)} -> ${String(desired.failure_threshold)}`,
           );
         }
         if (changes.length > 0) {

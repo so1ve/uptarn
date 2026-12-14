@@ -242,7 +242,7 @@ export function renderNodeDetail(
       ["Last seen", formatAge(node.last_seen_at, now)],
       [
         "Interval / Grace",
-        `${formatDuration(node.interval_secs)} / ${formatDuration(node.grace_secs)}`,
+        `${formatDuration(node.interval_secs)} / ${formatDuration(node.grace_secs)}${node.grace_managed ? theme.muted(" (agent)") : ""}`,
       ],
       ["Disk summary", node.primary_mount ?? "sum (all mounts)"],
       node.agent_version ? ["Agent", node.agent_version] : false,
@@ -459,6 +459,12 @@ export function renderMonitorDetail(
               `${formatDuration(mon.interval_secs)} / ${formatDuration(mon.probe.grace_secs)}`,
             ],
           ] as KvEntry[])),
+      [
+        "Failure threshold",
+        mon.failure_threshold === null
+          ? theme.muted("global default")
+          : `${mon.failure_threshold} consecutive failures`,
+      ],
       [
         "Visibility",
         formatVisibility(theme, mon.is_public, mon.public_managed),

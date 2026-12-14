@@ -30,6 +30,7 @@ import type {
 } from "../shared/index.ts";
 import {
   PERMANENT_MUTE_UNTIL,
+  formatDuration,
   isPermanentMute,
   pairIncidentEvents,
   unixNow,
@@ -175,6 +176,9 @@ const nonNegativeInt = Types.Integer({ min: 0 });
 const httpStatusCode = Types.Integer({ min: 100, max: 599 });
 const monitorIntervalSecs = Types.Integer({ min: 30, max: 86_400 });
 const monitorTimeoutMs = Types.Integer({ min: 500, max: 30_000 });
+const nodeGraceSecs = Types.Integer({ min: 10, max: 604_800 });
+const monitorFailureThresholdAdd = Types.Integer({ min: 1, max: 10 });
+const monitorFailureThresholdEdit = Types.Integer({ min: 0, max: 10 });
 
 const tokenAuthFlags = {
   token: {
@@ -275,6 +279,13 @@ function probeFlags(mode: "add" | "edit") {
       type: monitorTimeoutMs,
       group,
       description: `Probe timeout in milliseconds${isAdd ? " (default: 8000)" : ""}`,
+    },
+    failureThreshold: {
+      type: isAdd ? monitorFailureThresholdAdd : monitorFailureThresholdEdit,
+      group,
+      description: isAdd
+        ? "Consecutive failures before alerting (1-10, default: global setting)"
+        : "Consecutive failures before alerting (1-10, or 0 to use global default)",
     },
   } as const satisfies FlagsDefinition;
 }
@@ -726,6 +737,26 @@ export function createCli() {
       );
     },
   });
+  node.command("grace <id> <seconds>", {
+    description: "Set a node's offline grace period in seconds (10-604800)",
+    args: {
+      id: { description: "Node identifier" },
+      seconds: {
+        type: nodeGraceSecs,
+        description: "Grace period in seconds",
+      },
+    },
+    async run(ctx) {
+      await ctx.state.request(
+        "PATCH",
+        `/api/v1/admin/nodes/${encodeURIComponent(ctx.args.id)}`,
+        { grace_secs: ctx.args.seconds },
+      );
+      ctx.log.success(
+        `Node ${ctx.log.theme.bold(ctx.args.id)} grace period set to ${ctx.log.theme.accent(formatDuration(ctx.args.seconds))}.`,
+      );
+    },
+  });
   node.command("rotate <id>", {
     description: "Rotate a node's ingest Bearer token",
     args: { id: { description: "Node identifier" } },
@@ -805,6 +836,7 @@ export function createCli() {
         expected_body: ctx.flags.body,
         interval_secs: ctx.flags.interval,
         timeout_ms: ctx.flags.timeout,
+        failure_threshold: ctx.flags.failureThreshold ?? null,
         enabled: !ctx.flags.disabled,
         is_public: !ctx.flags.private,
       };
@@ -874,7 +906,7 @@ export function createCli() {
             {
               code: "ERR_AGENT_MANAGED",
               detail:
-                "only '--group', '--public', and '--public-url' can be updated on the hub",
+                "only '--group', '--public', '--public-url', and '--failure-threshold' can be updated on the hub",
               hints: [
                 "update probe settings in the agent config or pass only hub-editable flags",
               ],
@@ -885,6 +917,7 @@ export function createCli() {
           is_public?: boolean;
           public_url?: string | null;
           group?: string | null;
+          failure_threshold?: number | null;
         } = {};
         if (ctx.flags.public !== undefined) {
           patch.is_public = ctx.flags.public === "on";
@@ -894,6 +927,12 @@ export function createCli() {
         }
         if (ctx.flags.group !== undefined) {
           patch.group = ctx.flags.group.trim() || null;
+        }
+        if (ctx.flags.failureThreshold !== undefined) {
+          patch.failure_threshold =
+            ctx.flags.failureThreshold === 0
+              ? null
+              : ctx.flags.failureThreshold;
         }
         const res = await ctx.state.request<{ ok: boolean }>(
           "PATCH",
@@ -932,6 +971,12 @@ export function createCli() {
             : ctx.flags.body.trim() || null,
         interval_secs: ctx.flags.interval ?? existing.interval_secs,
         timeout_ms: ctx.flags.timeout ?? existing.probe.timeout_ms,
+        failure_threshold:
+          ctx.flags.failureThreshold === undefined
+            ? existing.failure_threshold
+            : ctx.flags.failureThreshold === 0
+              ? null
+              : ctx.flags.failureThreshold,
         enabled:
           ctx.flags.enabled === undefined
             ? existing.enabled
