@@ -94,6 +94,56 @@ watch(groupPopoverOpen, (isOpen) => {
   }
 });
 
+const GRACE_PRESETS = [
+  { label: "2m", secs: 120 },
+  { label: "5m", secs: 300 },
+  { label: "10m", secs: 600 },
+  { label: "15m", secs: 900 },
+] as const;
+
+const gracePopoverOpen = ref(false);
+const graceDraft = ref(120);
+
+watch(gracePopoverOpen, (isOpen) => {
+  if (isOpen) {
+    graceDraft.value = node.value?.grace_secs ?? 120;
+  }
+});
+
+const previewGraceSecs = computed(() => {
+  const val = Number(graceDraft.value);
+
+  return Number.isFinite(val) && val >= 10
+    ? Math.min(604_800, Math.floor(val))
+    : (node.value?.grace_secs ?? 120);
+});
+
+async function onSaveGrace(raw: number) {
+  const n = node.value;
+  if (!n || n.grace_managed) {
+    return;
+  }
+  const secs = Math.min(604_800, Math.max(10, Math.floor(Number(raw))));
+  if (!Number.isFinite(secs) || secs === n.grace_secs) {
+    gracePopoverOpen.value = false;
+
+    return;
+  }
+  const ok = await run(
+    "grace",
+    "Failed to update grace period",
+    async () => {
+      await apiFetch(nodeUrl(), "PATCH", { grace_secs: secs });
+
+      return `Offline grace set to ${formatDuration(secs)}`;
+    },
+    true,
+  );
+  if (ok) {
+    gracePopoverOpen.value = false;
+  }
+}
+
 const trafficPopoverOpen = ref(false);
 const resetDayDraft = ref(1);
 const hasMonthlyTraffic = computed(
@@ -384,6 +434,87 @@ async function onDelete() {
                   </UButton>
                 </div>
               </div>
+            </template>
+          </UPopover>
+
+          <UTooltip v-if="node.grace_managed" text="Managed by agent config">
+            <UButton
+              color="neutral"
+              disabled
+              icon="i-lucide-timer"
+              size="xs"
+              variant="soft"
+            >
+              Grace {{ formatDuration(node.grace_secs) }}
+            </UButton>
+          </UTooltip>
+
+          <UPopover v-else v-model:open="gracePopoverOpen">
+            <UButton
+              color="neutral"
+              icon="i-lucide-timer"
+              :loading="busy === 'grace'"
+              size="xs"
+              trailing-icon="i-lucide-chevron-down"
+              variant="soft"
+            >
+              Grace {{ formatDuration(node.grace_secs) }}
+            </UButton>
+            <template #content>
+              <form
+                class="w-64 space-y-2.5 p-3"
+                @submit.prevent="onSaveGrace(graceDraft)"
+              >
+                <div class="flex items-baseline justify-between gap-2">
+                  <span class="text-xs font-medium text-default">
+                    Offline grace (s)
+                  </span>
+                  <span class="font-mono text-[11px] text-dimmed tabular-nums">
+                    Offline after
+                    {{ formatDuration(node.interval_secs + previewGraceSecs) }}
+                  </span>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <UInput
+                    v-model.number="graceDraft"
+                    aria-label="Offline grace period in seconds"
+                    class="flex-1 font-mono tabular-nums"
+                    :max="604800"
+                    :min="10"
+                    required
+                    size="xs"
+                    type="number"
+                  />
+                  <UButton
+                    color="primary"
+                    :loading="busy === 'grace'"
+                    size="xs"
+                    type="submit"
+                  >
+                    Save
+                  </UButton>
+                </div>
+                <div
+                  class="flex items-center gap-1.5 border-t border-default pt-2"
+                >
+                  <UButton
+                    v-for="preset in GRACE_PRESETS"
+                    :key="preset.secs"
+                    :color="
+                      node.grace_secs === preset.secs ? 'primary' : 'neutral'
+                    "
+                    :disabled="busy === 'grace'"
+                    size="xs"
+                    type="button"
+                    :variant="
+                      node.grace_secs === preset.secs ? 'solid' : 'soft'
+                    "
+                    @click="onSaveGrace(preset.secs)"
+                  >
+                    {{ preset.label }}
+                  </UButton>
+                </div>
+              </form>
             </template>
           </UPopover>
 

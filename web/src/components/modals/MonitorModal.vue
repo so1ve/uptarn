@@ -2,7 +2,12 @@
 import { computed } from "vue";
 
 import type { MonitorSummary } from "../../lib/index.ts";
-import { apiFetch, useAction, useModalForm } from "../../lib/index.ts";
+import {
+  apiFetch,
+  useAction,
+  useModalForm,
+  useSnapshot,
+} from "../../lib/index.ts";
 import ConfirmPopover from "../ui/ConfirmPopover.vue";
 import MuteButton from "../ui/MuteButton.vue";
 
@@ -14,11 +19,15 @@ const props = defineProps<{
 
 const open = defineModel<boolean>("open", { default: false });
 
+const snap = useSnapshot();
 const { busy, run } = useAction();
 const methods = ["GET", "HEAD", "POST"];
 const isEdit = computed(() => props.monitor !== null);
 const managedByNode = computed(() => props.monitor?.managed_by_node_id ?? null);
 const publicManaged = computed(() => props.monitor?.public_managed ?? false);
+const globalFailureThreshold = computed(
+  () => snap.value.settings.failure_threshold,
+);
 
 const form = useModalForm(open, () => {
   const m = props.monitor;
@@ -36,12 +45,18 @@ const form = useModalForm(open, () => {
     expected_body: hub?.expected_body ?? "",
     interval_secs: m?.interval_secs ?? 60,
     timeout_ms: hub?.timeout_ms ?? 8000,
+    failure_threshold:
+      m?.failure_threshold == null ? "" : String(m.failure_threshold),
     enabled: m?.enabled ?? true,
     is_public: m?.is_public ?? true,
   };
 });
 
 async function onSubmit() {
+  const rawThreshold = String(form.failure_threshold ?? "").trim();
+  const failureThreshold = rawThreshold
+    ? Number.parseInt(rawThreshold, 10)
+    : null;
   const ok = await run(
     "save",
     "Could not save monitor",
@@ -51,9 +66,11 @@ async function onSubmit() {
           is_public?: boolean;
           public_url?: string | null;
           group?: string | null;
+          failure_threshold?: number | null;
         } = {
           group: form.group.trim() || null,
           public_url: form.is_public ? form.public_url.trim() || null : null,
+          failure_threshold: failureThreshold,
         };
         if (!publicManaged.value) {
           patch.is_public = form.is_public;
@@ -79,6 +96,7 @@ async function onSubmit() {
         expected_body: form.expected_body.trim() || null,
         interval_secs: Number(form.interval_secs || 60),
         timeout_ms: Number(form.timeout_ms || 8000),
+        failure_threshold: failureThreshold,
         enabled: form.enabled,
         is_public: form.is_public,
       });
@@ -207,21 +225,39 @@ async function onDelete() {
           </div>
         </template>
 
-        <UFormField label="Group (optional)" name="group">
-          <UInput
-            v-model="form.group"
-            class="w-full"
-            list="monitor-group-suggestions"
-            :maxlength="40"
-            placeholder="Ungrouped"
-          />
-          <datalist
-            v-if="groups && groups.length > 0"
-            id="monitor-group-suggestions"
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <UFormField label="Group (optional)" name="group">
+            <UInput
+              v-model="form.group"
+              class="w-full"
+              list="monitor-group-suggestions"
+              :maxlength="40"
+              placeholder="Ungrouped"
+            />
+            <datalist
+              v-if="groups && groups.length > 0"
+              id="monitor-group-suggestions"
+            >
+              <option v-for="g in groups" :key="g" :value="g" />
+            </datalist>
+          </UFormField>
+
+          <UFormField
+            hint="1–10 failures"
+            label="Failure threshold"
+            name="failure_threshold"
           >
-            <option v-for="g in groups" :key="g" :value="g" />
-          </datalist>
-        </UFormField>
+            <UInput
+              v-model="form.failure_threshold"
+              class="w-full font-mono tabular-nums"
+              :max="10"
+              :min="1"
+              :placeholder="`Default (${globalFailureThreshold})`"
+              step="1"
+              type="number"
+            />
+          </UFormField>
+        </div>
 
         <div class="flex flex-wrap items-center gap-6">
           <USwitch
