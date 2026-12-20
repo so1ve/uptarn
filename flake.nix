@@ -28,6 +28,7 @@
           src = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
+              ./index.html
               ./package.json
               ./pnpm-lock.yaml
               ./pnpm-workspace.yaml
@@ -45,7 +46,7 @@
           pnpmDeps = pkgs.fetchPnpmDeps {
             inherit (finalAttrs) pname version src;
             fetcherVersion = 5;
-            hash = "sha256-erHXf3WAjoXDpykjh+reJ0xel1ruaoRn2DthLlBA4o4=";
+            hash = "sha256-PFj19MQGgTjysFDjyZAQQA94E9Whk96Nrgofd8bKFbQ=";
           };
 
           nativeBuildInputs = [

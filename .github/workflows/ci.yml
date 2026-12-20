@@ -24,7 +24,7 @@ jobs:
           node-version: "24"
       - run: pnpm run types:cloudflare
       - run: pnpm run check
-      - run: pnpm exec wrangler deploy --dry-run
+      - run: pnpm exec cf deploy --dry-run
 
   agent:
     name: Agent

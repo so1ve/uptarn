@@ -1,15 +1,24 @@
 import process from "node:process";
 
+import { cloudflare } from "@cloudflare/vite-plugin";
 import ui from "@nuxt/ui/vite";
 import vue from "@vitejs/plugin-vue";
 import { defineConfig } from "vite";
 
+const useCloudflare =
+  process.env.VITE_DEMO !== "true" && process.env.VITE_TARGET !== "web";
+
 export default defineConfig({
   base: process.env.VITE_BASE ?? "/",
-  root: "web",
+  publicDir: "web/public",
   plugins: [
     vue(),
     ui({
+      autoImport: { dts: "web/auto-imports.d.ts" },
+      components: {
+        dirs: ["web/src/components"],
+        dts: "web/components.d.ts",
+      },
       icon: { clientBundle: { scan: true } },
       ui: {
         colors: {
@@ -18,8 +27,10 @@ export default defineConfig({
         },
       },
     }),
+    ...(useCloudflare ? [cloudflare()] : []),
   ],
   build: {
+    ...(useCloudflare ? {} : { outDir: "web/dist" }),
     rolldownOptions: {
       output: {
         codeSplitting: {
@@ -33,10 +44,14 @@ export default defineConfig({
       },
     },
   },
-  server: {
-    proxy: {
-      "/api": "http://127.0.0.1:8787",
-      "/healthz": "http://127.0.0.1:8787",
-    },
-  },
+  ...(useCloudflare
+    ? {}
+    : {
+        server: {
+          proxy: {
+            "/api": "http://127.0.0.1:8787",
+            "/healthz": "http://127.0.0.1:8787",
+          },
+        },
+      }),
 });

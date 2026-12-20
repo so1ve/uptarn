@@ -27,7 +27,7 @@ Covering mixed personal devices (VPS, homelab, NAS, routers), web services, and 
 
 ## Deploy Hub (Cloudflare Workers + D1)
 
-Keep `wrangler.jsonc` unmodified so upstream binding and routing updates merge cleanly. Instance-specific values (`database_id`, custom domains, `PUBLIC_BASE_URL`) live either in GitHub repository variables, Cloudflare Dashboard variables (preserved via `keep_vars: true`), or a gitignored `wrangler.local.jsonc`.
+Keep [cloudflare.config.ts](cloudflare.config.ts) unmodified so upstream binding and routing updates merge cleanly. Instance-specific values (`UPTARN_D1_DATABASE_ID`, `UPTARN_CUSTOM_DOMAIN`, `UPTARN_PUBLIC_BASE_URL`) live in GitHub repository variables or a gitignored `.env.local` file.
 
 ### Fork + GitHub Actions (Recommended)
 
@@ -38,7 +38,7 @@ Keep `wrangler.jsonc` unmodified so upstream binding and routing updates merge c
    - `UPTARN_D1_DATABASE_ID` = `<your-d1-database-id>`
    - Optional: `UPTARN_CUSTOM_DOMAIN` (e.g. `status.example.com`), `UPTARN_PUBLIC_BASE_URL`, `UPTARN_WORKER_NAME`, `UPTARN_D1_DATABASE_NAME`
 4. Run the **Deploy Worker** workflow once (or push to `main`).
-5. Configure `ADMIN_PASSWORD` and `ADMIN_TOKEN` (and optional `CF_ACCESS_*` / `TURNSTILE_*` — see [.dev.vars.example](.dev.vars.example)) in Cloudflare Dashboard or via `wrangler secret put`. Alert thresholds, retention days, and Telegram / Matrix / Webhook channels can be configured directly in the Web UI under **Settings**.
+5. Configure `ADMIN_PASSWORD` and `ADMIN_TOKEN` (and optional `CF_ACCESS_*` / `TURNSTILE_*` — see [.dev.vars.example](.dev.vars.example)) in Cloudflare Dashboard or via `cf workers secrets update`. Alert thresholds, retention days, and Telegram / Matrix / Webhook channels can be configured directly in the Web UI under **Settings**.
 
 ### One-click deploy (Cloudflare Workers Builds)
 
@@ -46,33 +46,30 @@ Keep `wrangler.jsonc` unmodified so upstream binding and routing updates merge c
 
 Cloudflare provisions the D1 database (`DB`), builds the dashboard, and deploys the Worker. After the first deploy:
 
-- Set `PUBLIC_BASE_URL` (plain-text variable) and `ADMIN_PASSWORD` / `ADMIN_TOKEN` (secrets) in the Cloudflare dashboard.
-- Set the Workers Builds deploy command to `pnpm run deploy` so future builds automatically apply `migrations/` to D1 before deploying.
+- Set `UPTARN_PUBLIC_BASE_URL` (build variable) and `ADMIN_PASSWORD` / `ADMIN_TOKEN` (runtime secrets) in the Cloudflare dashboard.
+- Apply `migrations/` to D1 with `pnpm exec cf d1 migrations apply <your-d1-database-id>`.
 
-### Local CLI deploy (`wrangler.local.jsonc`)
-
-```sh
-pnpm exec wrangler d1 create uptarn
-```
-
-Create a gitignored `wrangler.local.jsonc` containing only your instance overrides:
-
-```jsonc
-{
-  "d1_databases": [{ "binding": "DB", "database_id": "<your-d1-database-id>" }],
-  "routes": [{ "pattern": "status.example.com", "custom_domain": true }],
-  "vars": {
-    "PUBLIC_BASE_URL": "https://status.example.com",
-  },
-}
-```
-
-Then configure secrets and deploy (`pnpm run deploy` merges `wrangler.jsonc` + `wrangler.local.jsonc`, builds `web/dist`, applies remote D1 migrations, and deploys):
+### Local CLI deploy (`.env.local`)
 
 ```sh
-pnpm exec wrangler secret put ADMIN_PASSWORD
-pnpm exec wrangler secret put ADMIN_TOKEN
+pnpm exec cf d1 create --name uptarn
+```
+
+Create a gitignored `.env.local` containing only your instance overrides:
+
+```dotenv
+UPTARN_D1_DATABASE_ID=<your-d1-database-id>
+UPTARN_CUSTOM_DOMAIN=status.example.com
+UPTARN_PUBLIC_BASE_URL=https://status.example.com
+```
+
+Then apply remote D1 migrations, deploy, and configure secrets (`cf deploy` builds the dashboard and Worker bundle together):
+
+```sh
+pnpm exec cf d1 migrations apply <your-d1-database-id>
 pnpm run deploy
+pnpm exec cf workers secrets update ADMIN_PASSWORD --worker uptarn
+pnpm exec cf workers secrets update ADMIN_TOKEN --worker uptarn
 ```
 
 ## Self-Hosting Hub (Node.js / Docker / NixOS)
@@ -252,7 +249,7 @@ docker run -d --name uptarn-agent --restart unless-stopped --net=host \
 
 - **Cloudflare Workers (Fork + GitHub Actions)**: Click **Sync fork → Update branch** on GitHub. The **Deploy Worker** workflow builds the UI, applies new D1 migrations, and deploys automatically (or run **Deploy Worker** manually with a specific `v*.*.*` tag).
 - **Cloudflare Workers (One-click clone)**: Run the **Sync Upstream** workflow in your cloned repository's **Actions** tab (choose `latest-release` or `main`). Pushing to `main` triggers Workers Builds.
-- **Cloudflare Workers (Local CLI)**: Run `git pull && pnpm install && pnpm run deploy`. Because instance overrides stay in `wrangler.local.jsonc`, upstream changes to `wrangler.jsonc` apply automatically without conflicts.
+- **Cloudflare Workers (Local CLI)**: Run `git pull && pnpm install && pnpm exec cf d1 migrations apply <your-d1-database-id> && pnpm run deploy`. Because instance overrides stay in `.env.local`, upstream changes to `cloudflare.config.ts` apply automatically without conflicts.
 - **Docker**: Pull `ghcr.io/so1ve/uptarn:latest` (and `ghcr.io/so1ve/uptarn-agent:latest`) and recreate the container. SQLite migrations run automatically on Hub startup.
 - **NixOS**: Run `nix flake update uptarn` and rebuild your hosts.
 - **Static Agent binary**: Download the latest `uptarn-agent-{x86_64,aarch64}-unknown-linux-musl` asset and `.sha256` checksum from GitHub Releases, replace the binary, and restart the service.

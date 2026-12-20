@@ -1,10 +1,11 @@
 .devenv/
 .direnv/
-.wrangler/
+.cloudflare/
 .dev.vars
-wrangler.local.json
+.env
+.env.local
+.env.*.local
 wrangler.local.jsonc
-wrangler.prod.jsonc
 target/
 result
 node_modules/

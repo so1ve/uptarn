@@ -1,7 +1,7 @@
 /Cargo.lock
+/.cloudflare
 /.devenv
 /.direnv
-/.wrangler
 /devenv.lock
 /flake.lock
 /pnpm-lock.yaml
@@ -9,4 +9,3 @@
 /web/components.d.ts
 /target
 /web/dist
-/worker-configuration.d.ts

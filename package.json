@@ -18,16 +18,17 @@
     "node": "^24.16.0 || >=26.3.0"
   },
   "scripts": {
-    "build": "vite build",
+    "build": "VITE_TARGET=web vite build",
     "build:demo": "VITE_DEMO=true vite build",
+    "build:worker": "cf build",
     "check": "pnpm run build && pnpm run typecheck && pnpm run lint && pnpm run test",
     "cli": "node src/cli/index.ts",
-    "db:migrate": "node scripts/deploy-worker.ts --migrate-only",
-    "db:migrate:local": "wrangler d1 migrations apply DB --local",
-    "deploy": "node scripts/deploy-worker.ts",
-    "dev": "wrangler dev",
+    "db:migrate": "cf d1 migrations apply",
+    "db:migrate:local": "cf d1 migrations apply 00000000-0000-4000-8000-000000000002 --local",
+    "deploy": "cf deploy",
+    "dev": "cf dev",
     "dev:demo": "VITE_DEMO=true vite",
-    "dev:web": "vite",
+    "dev:web": "VITE_TARGET=web vite",
     "lint": "eslint . && prettier . --check",
     "lint:fix": "eslint . --fix && prettier . --write",
     "release": "bumpp",
@@ -35,7 +36,7 @@
     "start": "node src/cli/index.ts serve",
     "test": "vitest run && vitest run --config vitest.cloudflare.config.ts",
     "typecheck": "vue-tsc --noEmit",
-    "types:cloudflare": "wrangler types"
+    "types:cloudflare": "cf workers types"
   },
   "dependencies": {
     "@clerc/plugin-completions": "2.0.0-beta.4",
@@ -46,6 +47,7 @@
     "ws": "^8.23.0"
   },
   "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.1.1",
     "@cloudflare/vitest-plugin": "latest",
     "@iconify-json/lucide": "^1.2.158",
     "@internationalized/date": "^3.12.4",
@@ -57,6 +59,7 @@
     "@vitejs/plugin-vue": "^6.0.11",
     "@vueuse/core": "^15.0.0",
     "bumpp": "^12.3.0",
+    "cf": "^1.1.0",
     "echarts": "^6.1.0",
     "eslint": "^10.15.0",
     "prettier": "^3.10.1",
@@ -66,7 +69,6 @@
     "vitest": "latest",
     "vue": "^3.5.46",
     "vue-router": "^5.5.1",
-    "vue-tsc": "^3.3.14",
-    "wrangler": "latest"
+    "vue-tsc": "^3.3.14"
   }
 }

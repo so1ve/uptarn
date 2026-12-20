@@ -3,9 +3,12 @@
 .git
 .github
 **/node_modules
-.wrangler
+.cloudflare
 .dev.vars
-wrangler.prod.jsonc
+.dev.vars.*
+.env
+.env.*
+wrangler.local.jsonc
 /web/dist
 target
 result

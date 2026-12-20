@@ -11,7 +11,7 @@ on:
         required: false
         type: string
       dry_run:
-        description: Build and run wrangler deploy --dry-run without applying remote migrations
+        description: Build and run cf deploy --dry-run without applying remote migrations
         required: false
         default: false
         type: boolean
@@ -54,11 +54,14 @@ jobs:
           UPTARN_PUBLIC_BASE_URL: ${{ vars.UPTARN_PUBLIC_BASE_URL }}
         run: |
           if [ "$DRY_RUN" = "true" ]; then
-            pnpm run deploy -- --dry-run
+            pnpm exec cf deploy --dry-run
             exit 0
           fi
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "::error::Set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID repository secrets before deploying."
             exit 1
           fi
-          pnpm run deploy
+          if [ -n "$UPTARN_D1_DATABASE_ID" ]; then
+            pnpm exec cf d1 migrations apply "$UPTARN_D1_DATABASE_ID"
+          fi
+          pnpm exec cf deploy
